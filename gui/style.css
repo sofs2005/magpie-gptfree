@@ -46,7 +46,7 @@ button:disabled { opacity: .5; cursor: not-allowed }
 .shell { max-width: 1040px; margin: 0 auto }
 .header { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding-bottom: 20px; border-bottom: 1px solid var(--line) }
 .brand { display: flex; align-items: center; gap: 12px }
-.brand-icon { width: 42px; height: 42px; display: inline-grid; place-items: center; border-radius: 14px; background: #2465bb; color: white; font-size: 19px; font-weight: 740; letter-spacing: -.04em }
+.brand-icon { width: 42px; height: 42px; display: inline-grid; place-items: center; border-radius: 14px; background: #2465bb; color: white; font-size: 19px; font-weight: 740; letter-spacing: -.04em; overflow: hidden; flex: 0 0 auto }
 /* the plugin's own picture (package.json magpie.icon) in place of that
    blue G: the SVG carries its own rounded square, so no plate behind it */
 img.brand-icon { background: none; object-fit: contain }
