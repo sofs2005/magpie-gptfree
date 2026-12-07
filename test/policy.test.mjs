@@ -85,9 +85,9 @@ test("a corrupt settings file falls back to defaults instead of throwing", async
 test("quota sweep skips recently checked accounts and reports per-account results", async () => {
   const nowMs = Date.now();
   const rows = [
-    { email: "fresh@example.com", quotaCheckedAt: new Date(nowMs - 60_000).toISOString() },
-    { email: "stale@example.com", quotaCheckedAt: new Date(nowMs - 5 * 3600_000).toISOString() },
-    { email: "never@example.com", quotaCheckedAt: null },
+    { email: "fresh@example.com", quotaRefreshedAt: new Date(nowMs - 60_000).toISOString() },
+    { email: "stale@example.com", quotaRefreshedAt: new Date(nowMs - 5 * 3600_000).toISOString() },
+    { email: "never@example.com", quotaRefreshedAt: null },
   ];
   const probed = [];
   const summary = await runQuotaSweep({
@@ -387,7 +387,7 @@ test("roundRobin rotates starting accounts even when a preferredSlot is pinned",
   assert.equal(firsts.size, 3, "roundRobin must rotate past the pinned preferred slot");
 });
 
-test("quota sweep reads quotaCheckedAt from pool stats and allows staleAfterMinutes=0 to force check", async () => {
+test("quota sweep reads quotaRefreshedAt from pool stats and allows staleAfterMinutes=0 to force check", async () => {
   const statsStore = createInMemoryStatsStore();
   await recordQuotaCheck(
     { email: "fresh@example.com", quota: 8, rateLimited: false },

@@ -61,8 +61,11 @@ test("usage hook surfaces the refresh failure alongside stale windows", async ()
     { statsStore: store },
   );
   // Pretend the reset time was still in the future when this was recorded,
-  // so the reset has genuinely passed since: rewind the check timestamp.
+  // so the reset has genuinely passed since: rewind both the attempt and the
+  // confirmed-reading timestamps (an old success, so no failure backoff).
   store.state.accounts[accountSlotTag(email)].quotaCheckedAt =
+    new Date(Date.now() - 3600_000).toISOString();
+  store.state.accounts[accountSlotTag(email)].quotaRefreshedAt =
     new Date(Date.now() - 3600_000).toISOString();
   const account = { email, accessToken: jwt(7200, email), totp: seed };
   let probeCalls = 0;

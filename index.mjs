@@ -158,11 +158,31 @@ export const GPTFreePoolPlugin = async (ctx = {}) => {
         let plan = cached?.planType || "";
         const resetMs = Date.parse(cached?.limitedUntil || resetsAt || "");
         const checkedMs = cached?.quotaCheckedAt ? Date.parse(cached.quotaCheckedAt) : 0;
+        // Whether the reset has been re-CONFIRMED since it passed keys off
+        // `quotaRefreshedAt` (successful reads only), never `quotaCheckedAt`:
+        // a failed attempt used to advance the check timestamp and freeze the
+        // account on its stale number forever. Legacy rows written before the
+        // field existed have no `quotaRefreshedAt` — treating them as
+        // "never confirmed" is exactly what unfreezes them: the first usage
+        // poll after the reset probes upstream again.
+        const refreshedMs = cached?.quotaRefreshedAt ? Date.parse(cached.quotaRefreshedAt) : 0;
 
         const unknown = quota === null;
-        const resetPassed = resetMs > 0 && Date.now() >= resetMs && !(checkedMs >= resetMs);
+        const resetPassed = resetMs > 0 && Date.now() >= resetMs && !(refreshedMs >= resetMs);
+        // Failure backoff: if the most recent ATTEMPT failed (there is a
+        // quotaError and no successful confirmation after it) less than five
+        // minutes ago, do not hammer upstream on magpie's 30-second poll
+        // cadence — answer from cache plus the recorded error until the
+        // backoff window expires, then allow one retry.
+        const PROBE_FAILURE_BACKOFF_MS = 5 * 60 * 1000;
+        const lastAttemptFailed = Boolean(cached?.quotaError) && refreshedMs < checkedMs;
+        const backoffActive = lastAttemptFailed && checkedMs > 0
+          && Date.now() - checkedMs < PROBE_FAILURE_BACKOFF_MS;
         let refreshError = null;
-        if (unknown || resetPassed) {
+        if (backoffActive && (unknown || resetPassed)) {
+          refreshError = "本次刷新失败：" + String(cached.quotaError || "额度查询失败").slice(0, 120);
+        }
+        if ((unknown || resetPassed) && !backoffActive) {
           // The probe needs the same network path the rest of the pool uses:
           // bare chatgpt.com is unreachable for users who must go through a
           // proxy, and an expired access token must be re-authorized before
