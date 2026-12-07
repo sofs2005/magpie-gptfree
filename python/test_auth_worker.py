@@ -231,5 +231,62 @@ class FollowStatusMatrixTests(unittest.TestCase):
         self.assertTrue(result["status"].startswith("failed:unexpected"), result["status"])
 
 
+class TestTerminalErrorExtraction(unittest.TestCase):
+    """Terminal account-death codes must reach the JS side machine-readably.
+
+    Only true account-state rejections classify as terminal; password/TOTP
+    mistakes, captcha walls and HTML never do.
+    """
+
+    def test_nested_error_code_extracted(self):
+        detail = json.dumps({"error": {"code": "account_deactivated", "message": "This account has been deactivated"}})
+        self.assertEqual(auth_worker.extract_upstream_error_code(detail), "account_deactivated")
+
+    def test_flat_error_string_extracted(self):
+        detail = json.dumps({"error": "user_not_found"})
+        self.assertEqual(auth_worker.extract_upstream_error_code(detail), "user_not_found")
+
+    def test_dict_detail_extracted(self):
+        self.assertEqual(
+            auth_worker.extract_upstream_error_code({"error": {"code": "user_deactivated"}}),
+            "user_deactivated",
+        )
+
+    def test_free_text_message_never_classifies(self):
+        # Messages are natural language, not snake_case tokens: no extraction.
+        detail = json.dumps({"error": {"message": "Incorrect password"}})
+        self.assertEqual(auth_worker.extract_upstream_error_code(detail), "")
+
+    def test_html_body_never_classifies(self):
+        self.assertEqual(auth_worker.extract_upstream_error_code("<html><body>cf</body></html>"), "")
+
+    def test_terminal_set_membership(self):
+        for code in ("account_deactivated", "user_deactivated", "account_not_found", "user_not_found"):
+            self.assertIn(code, auth_worker.TERMINAL_ERROR_CODES)
+        # Transient credential / wall states must NOT be terminal.
+        for code in ("wrong_password", "invalid_totp", "incorrect_totp", "captcha_required"):
+            self.assertNotIn(code, auth_worker.TERMINAL_ERROR_CODES)
+
+    def test_mark_terminal_annotates_terminal_only(self):
+        dead = auth_worker.mark_terminal({
+            "ok": False, "error": "mfa_verify_failed_400",
+            "detail": json.dumps({"error": {"code": "account_deactivated"}}),
+        })
+        self.assertEqual(dead.get("error_kind"), "terminal")
+        self.assertEqual(dead.get("error_code"), "account_deactivated")
+
+        transient = auth_worker.mark_terminal({
+            "ok": False, "error": "mfa_verify_failed_400",
+            "detail": json.dumps({"error": {"code": "incorrect_totp"}}),
+        })
+        # Code surfaces for diagnostics but the terminal kind does not.
+        self.assertEqual(transient.get("error_code"), "incorrect_totp")
+        self.assertNotIn("error_kind", transient)
+
+        unknown = auth_worker.mark_terminal({"ok": False, "error": "network", "detail": "boom"})
+        self.assertNotIn("error_code", unknown)
+        self.assertNotIn("error_kind", unknown)
+
+
 if __name__ == "__main__":
     unittest.main()

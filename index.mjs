@@ -178,11 +178,19 @@ export const GPTFreePoolPlugin = async (ctx = {}) => {
         const lastAttemptFailed = Boolean(cached?.quotaError) && refreshedMs < checkedMs;
         const backoffActive = lastAttemptFailed && checkedMs > 0
           && Date.now() - checkedMs < PROBE_FAILURE_BACKOFF_MS;
+        // Terminally dead accounts are never probed upstream — the account
+        // no longer exists, so the 30-second poll cadence would be pure
+        // risk-control exposure. The GUI manual refresh (forceProbe) is the
+        // only re-verification path; a successful probe revives the account.
+        const deadAt = typeof cached?.deadAt === "string" ? cached.deadAt : null;
         let refreshError = null;
-        if (backoffActive && (unknown || resetPassed)) {
+        if (deadAt) {
+          const reason = typeof cached?.deadReason === "string" ? cached.deadReason : "account_deactivated";
+          refreshError = "账号已被停用（" + reason + "），已停止自动探测；请在 GPT号池 页面手动检测/刷新复核";
+        } else if (backoffActive && (unknown || resetPassed)) {
           refreshError = "本次刷新失败：" + String(cached.quotaError || "额度查询失败").slice(0, 120);
         }
-        if ((unknown || resetPassed) && !backoffActive) {
+        if ((unknown || resetPassed) && !backoffActive && !deadAt) {
           // The probe needs the same network path the rest of the pool uses:
           // bare chatgpt.com is unreachable for users who must go through a
           // proxy, and an expired access token must be re-authorized before

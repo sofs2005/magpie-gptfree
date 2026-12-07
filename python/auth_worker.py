@@ -102,6 +102,78 @@ def resolve_proxy(custom_proxy: str = "") -> str:
     return ""
 
 
+# Upstream error codes that mean the ACCOUNT itself is terminal — it is
+# deactivated or does not exist, so no amount of retrying the password/TOTP
+# flow will ever produce a token.  Credential mistakes (wrong_password,
+# invalid_totp, incorrect_totp), captcha/CF walls and any 5xx/network shape
+# are deliberately NOT in this set: they are transient and must never
+# poison-mark an account as dead.
+TERMINAL_ERROR_CODES = frozenset({
+    "account_deactivated",
+    "user_deactivated",
+    "account_not_found",
+    "user_not_found",
+    "account_disabled",
+    "user_disabled",
+    "account_banned",
+    "user_banned",
+    "account_suspended",
+    "user_suspended",
+})
+
+
+def extract_upstream_error_code(detail) -> str:
+    """Pull OpenAI's machine error code out of a failed auth response body.
+
+    The password/verify and mfa/verify endpoints answer failures with JSON
+    like ``{"error": {"code": "account_deactivated", ...}}`` or occasionally
+    a flat ``{"error": "account_deactivated"}``.  Only snake_case-ish machine
+    tokens are accepted — free-text messages and HTML never classify, so a
+    captcha page can never masquerade as a terminal account state.
+    """
+    candidates = []
+    if isinstance(detail, dict):
+        err = detail.get("error")
+        if isinstance(err, dict):
+            candidates.append(err.get("code"))
+            candidates.append(err.get("error"))
+        elif isinstance(err, str):
+            candidates.append(err)
+        for key in ("code", "error_code"):
+            if key in detail:
+                candidates.append(detail.get(key))
+        # One level of nesting for shapes like {"detail": {"error": ...}}.
+        inner = detail.get("detail")
+        if isinstance(inner, dict):
+            nested_err = inner.get("error")
+            if isinstance(nested_err, dict):
+                candidates.append(nested_err.get("code"))
+            elif isinstance(nested_err, str):
+                candidates.append(nested_err)
+    elif isinstance(detail, str):
+        try:
+            parsed = json.loads(detail)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict):
+            return extract_upstream_error_code(parsed)
+    import re as _code_re
+    for cand in candidates:
+        if isinstance(cand, str) and _code_re.fullmatch(r"[a-z][a-z0-9_]{2,63}", cand.strip()):
+            return cand.strip()
+    return ""
+
+
+def mark_terminal(result: dict) -> dict:
+    """Annotate a failure dict with error_code / error_kind when terminal."""
+    code = extract_upstream_error_code(result.get("detail"))
+    if code:
+        result["error_code"] = code
+        if code in TERMINAL_ERROR_CODES:
+            result["error_kind"] = "terminal"
+    return result
+
+
 def login_with_password_and_totp(email: str, password: str, totp_secret: str = "", proxy: str = "") -> dict:
     """
     Log in to OpenAI Platform OAuth via email, password, and optional TOTP 2FA.
@@ -194,7 +266,7 @@ def login_with_password_and_totp(email: str, password: str, totp_secret: str = "
         return {"ok": False, "error": f"password_verify_network_error: {str(e)}"}
 
     if login_resp.status_code != 200:
-        return {"ok": False, "error": f"password_verify_failed_{login_resp.status_code}", "detail": login_resp.text}
+        return mark_terminal({"ok": False, "error": f"password_verify_failed_{login_resp.status_code}", "detail": login_resp.text})
 
     login_data = login_resp.json() if login_resp.text else {}
     continue_url = str(login_data.get("continue_url") or "").strip()
@@ -254,7 +326,7 @@ def login_with_password_and_totp(email: str, password: str, totp_secret: str = "
                 return {"ok": False, "error": f"mfa_verify_network_error: {str(e)}"}
 
             if mfa_resp.status_code != 200:
-                return {"ok": False, "error": f"mfa_verify_failed_{mfa_resp.status_code}", "detail": mfa_resp.text}
+                return mark_terminal({"ok": False, "error": f"mfa_verify_failed_{mfa_resp.status_code}", "detail": mfa_resp.text})
 
             mfa_data = mfa_resp.json() if mfa_resp.text else {}
             mfa_continue_url = str(mfa_data.get("continue_url") or "").strip()
@@ -263,7 +335,7 @@ def login_with_password_and_totp(email: str, password: str, totp_secret: str = "
                 auth_code = str((parsed_params.get("code") or [""])[0]).strip()
 
     if not auth_code:
-        return {"ok": False, "error": "no_auth_code_obtained", "detail": login_data}
+        return mark_terminal({"ok": False, "error": "no_auth_code_obtained", "detail": login_data})
 
     # 4. Exchange Token
     platform_base = "https://platform.openai.com"
@@ -672,7 +744,17 @@ def main() -> None:
         # Output is consumed privately by the Magpie plugin host; never dump
         # upstream HTML or diagnostic detail that may contain session data.
         if not value.get("ok"):
-            print(json.dumps({"ok": False, "error": str(value.get("error") or "auth_failed")[:120]}))
+            failure = {"ok": False, "error": str(value.get("error") or "auth_failed")[:120]}
+            # Terminal account states (deactivated / not found) must reach
+            # the JS side as machine-readable fields so the account can be
+            # parked instead of retried on every sweep.  The code itself is
+            # a fixed snake_case token, never user data.
+            code = str(value.get("error_code") or "")
+            if code:
+                failure["error_code"] = code[:64]
+            if value.get("error_kind") == "terminal" and code:
+                failure["error_kind"] = "terminal"
+            print(json.dumps(failure))
             return
         print(json.dumps({
             "ok": True, "access_token": value.get("access_token") or "",

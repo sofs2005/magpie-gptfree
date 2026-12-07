@@ -392,6 +392,18 @@
         title: "缺失或异常 Token，请检测/刷新授权",
       };
     }
+    if (status === "dead") {
+      const reason = account.deadReason || "account_deactivated";
+      const when = account.deadAt ? formatTime(account.deadAt, "停用于 ") : "";
+      return {
+        cls: "dead",
+        pillText: "账号已停用",
+        statusLabel: "已停用",
+        quotaCell: "停用",
+        title: ("上游已停用该账号（" + reason + "）" + (when ? " · " + when : "") +
+          " · 不再参与轮换与自动探测 · 点击检测/刷新可复核复活"),
+      };
+    }
     if (status === "error") {
       return {
         cls: "warn",
@@ -539,8 +551,9 @@
       : erroredAccounts > 0
         ? `其中 ${erroredAccounts} 个账号额度查询失败`
         : "从上游状态接口读取";
+    const deadAccounts = Number(qs.dead ?? 0);
     $("statsMeta").textContent = totalAccounts
-      ? `共 ${totalAccounts} 个账号 · 可用 ${activeAccounts} · 限流 ${limitedAccounts} · 待检测 ${uncheckedAccounts}${erroredAccounts ? ` · 查询失败 ${erroredAccounts}` : ""}`
+      ? `共 ${totalAccounts} 个账号 · 可用 ${activeAccounts} · 限流 ${limitedAccounts} · 待检测 ${uncheckedAccounts}${erroredAccounts ? ` · 查询失败 ${erroredAccounts}` : ""}${deadAccounts ? ` · 已停用 ${deadAccounts}` : ""}`
       : "号池暂无账号 · 请先在「批量导入」添加账号";
 
     if ($("refreshStatsQuota")) {
@@ -551,6 +564,9 @@
     if (!accounts.length) {
       hint.classList.add("hidden");
       hint.textContent = "";
+    } else if (deadAccounts > 0 && activeAccounts === 0 && deadAccounts + limitedAccounts >= totalAccounts) {
+      hint.classList.remove("hidden");
+      hint.textContent = `当前有 ${deadAccounts} 个账号已被上游停用（终态），不再参与轮换与自动探测。若认为系误封或已解封，请点击该账号的「检测额度」/「检测/刷新」手动复核，成功即自动恢复。`;
     } else if (erroredAccounts > 0 && activeAccounts === 0) {
       hint.classList.remove("hidden");
       hint.textContent = "部分或全部账号查询生图额度失败：登录走 auth.openai.com，而生图额度查询需访问 chatgpt.com。请确认本机 HTTP(S) 代理可访问 chatgpt.com 后点击「刷新全部额度」。";
@@ -686,8 +702,12 @@
       const resetPart = account.quotaResetAt ? formatTime(account.quotaResetAt, "预计恢复 ") : "";
       const checkedPart = account.quotaCheckedAt ? formatTime(account.quotaCheckedAt, "额度检测于 ") : "";
       const errPart = account.quotaError ? "额度错误：" + account.quotaError : "";
+      const deadPart = account.deadAt
+        ? "账号已停用（" + (account.deadReason || "account_deactivated") + "）" + formatTime(account.deadAt, " · 停用于 ")
+        : "";
       const sub = [
         formatTime(account.updatedAt),
+        deadPart,
         checkedPart,
         resetPart,
         usagePart,
