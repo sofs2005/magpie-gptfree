@@ -1,19 +1,32 @@
 /**
- * Standalone Magpie GUI and token-pool providers (GPT号池).
- * GUI entry runs in the plugin-host and serves its own sandboxed page.
- * Primary import & management live in the left-sidebar page (GPT号池).
+ * GPT号池 — Magpie multi-account access-token pool provider plugin.
+ *
+ * The sidebar GUI is gone: batch TXT import rides magpie's native
+ * `auth.import` hook (account page file picker / paste), rotation is
+ * controlled by magpie's per-provider boolean switches (`auth.options`),
+ * and the quota sweep runs on a process-internal timer started here at
+ * plugin load. The browser PKCE sign-in stays the one plugin-side OAuth
+ * method.
  */
 import { CODEX_BASE, discoverPoolModels, poolFetch, probeAccountImageQuota } from "./lib/codex-pool.mjs";
-import { GUI_PORT, startGuiServer } from "./lib/gui-service.mjs";
 import { accountSlotTag, createPoolConnector, POOL_MARKER, POOL_PROVIDER } from "./lib/pool-connection.mjs";
+import { importAccountTexts } from "./lib/auth-import.mjs";
+import { isImporting } from "./lib/importer.mjs";
+import { startQuotaSweep } from "./lib/quota-sweep.mjs";
 import { readPoolStats } from "./lib/pool-stats.mjs";
-import { resolvePoolProxy } from "./lib/pool-settings.mjs";
+import {
+  quotaSweepEnabled,
+  readSettings,
+  resolvePoolProxy,
+  setMagpieOptionsApi,
+} from "./lib/pool-settings.mjs";
 import { listPool } from "./lib/pool-vault.mjs";
-import { nativeImportMethod, webOAuthMethod } from "./lib/provider-native-signin.mjs";
+import { webOAuthMethod } from "./lib/provider-native-signin.mjs";
 
 let sharedClient = null;
 let sharedConnector = null;
 let sharedActiveKey = null;
+let sweepController = null;
 
 function ensurePoolConnector(ctx) {
   if (typeof ctx?.magpie?.account === "function") {
@@ -36,49 +49,78 @@ function slotFromAuth(auth) {
   return typeof slot === "string" && /^s[0-9a-f]{6,16}$/i.test(slot) ? slot : "";
 }
 
-export const GPTFreeGuiPlugin = async (ctx, options) => {
-  const raw = options?.port ?? GUI_PORT;
-  const port = Number(raw);
-  if (!Number.isSafeInteger(port) || port < 1 || port > 65535)
-    throw new Error("GPT号池 GUI: invalid service port");
-  const connection = ensurePoolConnector(ctx) || createPoolConnector(ctx.client);
-  // The GUI port is normally held by the previous host, which is still
-  // shutting down: a host restart overlaps the two for a moment.
-  // startGuiServer waits for the port, so the plugin load does not: the
-  // pool's provider side needs no GUI service and its models hook must
-  // register at once ("GPT号池 has no endpoint configured" otherwise).
-  startGuiServer({ port, onPoolChange: () => connection.sync() }).catch(async (error) => {
-    const message = "GPT号池 GUI service could not start (" +
-      String(error?.message || error) + "); the pool provider stays available, " +
-      "the sidebar page is unavailable until the plugin host restarts";
+/**
+ * Start the in-process quota sweep once per host. Hard-coded cadence per
+ * the migration design (stale after 120min, probe every 30min, pause while
+ * an import is in flight); the magpie `quota-sweep` switch is the master
+ * toggle. The first pass is delayed 90s so plugin-host startup does not
+ * collide with it.
+ */
+function startPoolSweep(ctx) {
+  if (sweepController) return sweepController;
+  const logLine = (line) => {
     try {
-      await ctx?.client?.app?.log?.({
-        body: { service: "gptfree", level: "warn", message },
+      void sharedClient?.app?.log?.({
+        body: { service: "gptfree", level: "info", message: line },
       });
     } catch {
-      // A log that cannot be written must not stop the plugin from loading.
+      // Logging must never break the sweep.
     }
+  };
+  // startQuotaSweep reads a settings object per tick; the sweep shape it
+  // expects now comes from hard-coded defaults plus the magpie switch, the
+  // legacy file only still supplying the network proxy it resolves itself.
+  const readSweepSettings = async () => {
+    let network = { proxy: "" };
+    try {
+      const legacy = await readSettings();
+      if (legacy?.network && typeof legacy.network === "object") network = legacy.network;
+    } catch {
+      // Unreadable legacy settings fall back to the environment proxy.
+    }
+    return {
+      sweep: {
+        enabled: quotaSweepEnabled(POOL_PROVIDER),
+        intervalMinutes: 30,
+        staleAfterMinutes: 120,
+        pauseDuringImport: true,
+      },
+      network,
+    };
+  };
+  sweepController = startQuotaSweep({
+    readSettings: readSweepSettings,
+    poolRead: () => listPool(),
+    isBusy: () => isImporting(),
+    initialDelayMs: 90_000,
+    log: logLine,
   });
-  // Restore Magpie's per-account local-pool slots automatically after
-  // restarting. A corrupt vault must not make the GUI inaccessible.
-  try {
-    await connection.sync();
-  } catch {
-    await ctx.client.app.log({
-      body: { service: "gptfree", level: "warn",
-        message: "Could not restore local account-pool state; inspect GUI pool storage" },
-    }).catch(() => {});
-  }
-  return {};
-};
+  return sweepController;
+}
 
 /**
- * Separate, multi-account access-token pool mode.
+ * Multi-account access-token pool provider.
  * Every admitted vault account is synchronized to its own Magpie Providers
  * account row, allowing individual selection, preferred routing, and failover.
  */
 export const GPTFreePoolPlugin = async (ctx = {}) => {
+  // Capture magpie's options API once: the pool fetch path reads rotation
+  // switches through it at runtime, with no restart needed when they flip.
+  if (ctx?.magpie && typeof ctx.magpie === "object") {
+    setMagpieOptionsApi(ctx.magpie);
+  }
   const connector = ensurePoolConnector(ctx);
+  startPoolSweep(ctx);
+  // Restore Magpie's per-account local-pool slots automatically after
+  // restarting. A corrupt vault must not make the provider unloadable.
+  try {
+    await connector?.sync();
+  } catch {
+    await ctx?.client?.app?.log?.({
+      body: { service: "gptfree", level: "warn",
+        message: "Could not restore local account-pool state; inspect pool storage" },
+    }).catch(() => {});
+  }
   return {
     config: async (cfg) => {
       cfg.provider ??= {};
@@ -92,17 +134,75 @@ export const GPTFreePoolPlugin = async (ctx = {}) => {
     auth: {
       provider: POOL_PROVIDER,
       maxConcurrency: 2,
+      // Native per-provider switches, read through input.magpie.option at
+      // runtime. Both rotation switches off is upstream's original
+      // preferred-slot behaviour; quota-first wins when both are on.
+      options: [
+        {
+          key: "round-robin",
+          label: "轮询轮换（round-robin）",
+          labels: { zh: "轮询轮换", "zh-TW": "輪詢輪換" },
+          description: "每次请求切换到下一个账号；与「优先低用量账号」同开时后者优先",
+          descriptions: { zh: "每次请求切换到下一个账号；与「优先低用量账号」同开时后者优先", "zh-TW": "每次請求切換到下一個帳號；與「優先低用量帳號」同開時後者優先" },
+          default: false,
+          placement: "top",
+        },
+        {
+          key: "quota-first",
+          label: "优先低用量账号（quota-first）",
+          labels: { zh: "优先低用量账号", "zh-TW": "優先低用量帳號" },
+          description: "优先使用剩余生图额度多的账号；与轮询同开时以此为准",
+          descriptions: { zh: "优先使用剩余生图额度多的账号；与轮询同开时以此为准", "zh-TW": "優先使用剩餘生圖額度多的帳號；與輪詢同開時以此為準" },
+          default: false,
+          placement: "top",
+        },
+        {
+          key: "skip-rate-limited",
+          label: "跳过限流账号",
+          labels: { zh: "跳过限流账号", "zh-TW": "跳過限流帳號" },
+          description: "请求路由时跳过仍在限流冷却期内的账号",
+          descriptions: { zh: "请求路由时跳过仍在限流冷却期内的账号", "zh-TW": "請求路由時跳過仍在限流冷卻期內的帳號" },
+          default: true,
+          placement: "top",
+        },
+        {
+          key: "respect-preferred-slot",
+          label: "优先当前选中账号",
+          labels: { zh: "优先当前选中账号", "zh-TW": "優先當前選中帳號" },
+          description: "在 Providers 中手动选中的账号优先于轮换顺序",
+          descriptions: { zh: "在 Providers 中手动选中的账号优先于轮换顺序", "zh-TW": "在 Providers 中手動選中的帳號優先於輪換順序" },
+          default: true,
+          placement: "top",
+        },
+        {
+          key: "quota-sweep",
+          label: "定时额度巡检",
+          labels: { zh: "定时额度巡检", "zh-TW": "定時額度巡檢" },
+          description: "每 30 分钟复查各账号剩余生图额度（导入期间自动暂停）",
+          descriptions: { zh: "每 30 分钟复查各账号剩余生图额度（导入期间自动暂停）", "zh-TW": "每 30 分鐘複查各帳號剩餘生圖額度（匯入期間自動暫停）" },
+          default: true,
+          placement: "top",
+        },
+      ],
+      // magpie's native account-file import: the account page offers the
+      // file picker and paste box itself; the hook parses, logs in and
+      // admits each account, one result row per line.
+      importFrom: "TXT 文件，每行一个账号：邮箱----密码----TOTP密钥（---- 为四个连字符）",
+      importFroms: {
+        zh: "TXT 文件，每行一个账号：邮箱----密码----TOTP密钥（---- 为四个连字符）",
+        "zh-TW": "TXT 檔案，每行一個帳號：郵箱----密碼----TOTP金鑰（---- 為四個連字號）",
+      },
+      async import(texts, { signal } = {}) {
+        return importAccountTexts(texts, {
+          signal,
+          syncPool: () => sharedConnector?.sync(),
+        });
+      },
       // Multi-account management stays enabled so every pooled account gets its
-      // own toggleable row in Magpie Providers. Supports both browser OAuth
-      // sign-in (open or copy link) and native TXT batch file import.
+      // own toggleable row in Magpie Providers. Browser OAuth sign-in is the
+      // one method magpie cannot provide natively.
       methods: [
         webOAuthMethod({
-          syncPool: () => sharedConnector?.sync(),
-          claimSlotKey: (slot, key) => sharedConnector?.claimKey(slot, key),
-          activeKey: () => (sharedActiveKey ? sharedActiveKey() : ""),
-        }),
-        nativeImportMethod({
-          ...(connector ? { server: () => startGuiServer({ port: GUI_PORT, onPoolChange: () => sharedConnector?.sync() }) } : {}),
           syncPool: () => sharedConnector?.sync(),
           claimSlotKey: (slot, key) => sharedConnector?.claimKey(slot, key),
           activeKey: () => (sharedActiveKey ? sharedActiveKey() : ""),
@@ -180,17 +280,24 @@ export const GPTFreePoolPlugin = async (ctx = {}) => {
           && Date.now() - checkedMs < PROBE_FAILURE_BACKOFF_MS;
         // Terminally dead accounts are never probed upstream — the account
         // no longer exists, so the 30-second poll cadence would be pure
-        // risk-control exposure. The GUI manual refresh (forceProbe) is the
-        // only re-verification path; a successful probe revives the account.
+        // risk-control exposure. magpie marks the row lapsed: it shows
+        //「需要重新登录」with its own re-sign-in / remove buttons, which is
+        // exactly the action a dead account needs.
         const deadAt = typeof cached?.deadAt === "string" ? cached.deadAt : null;
-        let refreshError = null;
         if (deadAt) {
-          const reason = typeof cached?.deadReason === "string" ? cached.deadReason : "account_deactivated";
-          refreshError = "账号已被停用（" + reason + "），已停止自动探测；请在 GPT号池 页面手动检测/刷新复核";
-        } else if (backoffActive && (unknown || resetPassed)) {
+          return {
+            plan,
+            user: account.email,
+            windows: [],
+            signIn: "expired",
+            error: "账号已被 OpenAI 停用，建议移除后重新导入",
+          };
+        }
+        let refreshError = null;
+        if (backoffActive && (unknown || resetPassed)) {
           refreshError = "本次刷新失败：" + String(cached.quotaError || "额度查询失败").slice(0, 120);
         }
-        if ((unknown || resetPassed) && !backoffActive && !deadAt) {
+        if ((unknown || resetPassed) && !backoffActive) {
           // The probe needs the same network path the rest of the pool uses:
           // bare chatgpt.com is unreachable for users who must go through a
           // proxy, and an expired access token must be re-authorized before
@@ -250,3 +357,9 @@ export const GPTFreePoolPlugin = async (ctx = {}) => {
     },
   };
 };
+
+/** Test seam: stop the sweep a started host left running. */
+export function stopPoolSweepForTests() {
+  try { sweepController?.stop(); } catch {}
+  sweepController = null;
+}

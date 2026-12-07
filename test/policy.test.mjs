@@ -1,31 +1,35 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  ROTATION_STRATEGIES,
   createDefaultSettings,
-  mergeSettings,
+  legacyRotationFlags,
   normalizeSettings,
   readSettings,
-  writeSettings,
+  resolveRotationSettings,
+  quotaSweepEnabled,
+  setMagpieOptionsApi,
+  invalidateRotationCache,
 } from "../lib/pool-settings.mjs";
 import { runQuotaSweep, startQuotaSweep } from "../lib/quota-sweep.mjs";
 import { createInMemoryStatsStore, recordQuotaCheck } from "../lib/pool-stats.mjs";
 import { accountSlotTag } from "../lib/pool-connection.mjs";
 import { rotateAccountsForTest } from "../lib/codex-pool.mjs";
-import { createGuiService } from "../lib/gui-service.mjs";
 
 async function tempDir(tag) {
   return mkdtemp(join(tmpdir(), `gptfree-${tag}-`));
 }
 
-// --- settings ------------------------------------------------------------
+// --- settings (legacy read-only layer + magpie options) -------------------
 
-test("settings defaults are valid and cover every rotation strategy", () => {
+test("settings defaults are valid booleans without a strategy enum", () => {
   const defaults = createDefaultSettings();
-  assert.ok(ROTATION_STRATEGIES.includes(defaults.rotation.strategy));
+  assert.equal(defaults.rotation.roundRobin, false);
+  assert.equal(defaults.rotation.quotaFirst, false);
+  assert.equal(defaults.rotation.skipRateLimited, true);
+  assert.equal(defaults.rotation.respectPreferredSlot, true);
   assert.equal(defaults.sweep.enabled, true);
   assert.ok(defaults.sweep.intervalMinutes > 0);
   // Round-tripping the defaults must not change them.
@@ -34,38 +38,36 @@ test("settings defaults are valid and cover every rotation strategy", () => {
   assert.deepEqual(normalizeSettings("garbage"), defaults);
 });
 
-test("settings reject an unknown strategy and clamp out-of-range numbers", () => {
+test("legacy strategy enums map onto the boolean rotation flags", () => {
+  assert.deepEqual(legacyRotationFlags({ strategy: "roundRobin" }), {
+    roundRobin: true, quotaFirst: false, skipRateLimited: true, respectPreferredSlot: true,
+  });
+  assert.deepEqual(legacyRotationFlags({ strategy: "quotaFirst" }), {
+    roundRobin: false, quotaFirst: true, skipRateLimited: true, respectPreferredSlot: true,
+  });
+  assert.deepEqual(legacyRotationFlags({ strategy: "preferred" }), {
+    roundRobin: false, quotaFirst: false, skipRateLimited: true, respectPreferredSlot: true,
+  });
+  // prioritySlots is deliberately dropped by the migration.
+  assert.ok(!("prioritySlots" in legacyRotationFlags({ strategy: "quotaFirst", prioritySlots: ["s0123456789"] })));
+});
+
+test("settings clamp out-of-range sweep numbers and ignore unknown strategies", () => {
   const bad = normalizeSettings({
     rotation: { strategy: "random-evil", skipRateLimited: "yes" },
     sweep: { intervalMinutes: -5, staleAfterMinutes: 999999 },
   });
-  assert.equal(bad.rotation.strategy, "preferred");
+  assert.equal(bad.rotation.roundRobin, false);
+  assert.equal(bad.rotation.quotaFirst, false);
   assert.equal(bad.rotation.skipRateLimited, true);
   assert.equal(bad.sweep.intervalMinutes, 0);
   assert.equal(bad.sweep.staleAfterMinutes, 24 * 60);
 });
 
-test("settings persist across a restart and never store credentials", async () => {
-  const dir = await tempDir("settings");
-  const file = join(dir, "pool-settings.json");
-  try {
-    assert.equal((await readSettings({ file })).rotation.strategy, "preferred");
-    await writeSettings(mergeSettings(null, {
-      rotation: { strategy: "quotaFirst", respectPreferredSlot: false },
-      sweep: { intervalMinutes: 45 },
-    }), { file });
-
-    const reread = await readSettings({ file });
-    assert.equal(reread.rotation.strategy, "quotaFirst");
-    assert.equal(reread.rotation.respectPreferredSlot, false);
-    assert.equal(reread.sweep.intervalMinutes, 45);
-
-    const raw = await readFile(file, "utf8");
-    assert.ok(!raw.includes("@"), "settings must not contain emails");
-    assert.ok(!raw.includes("eyJ"), "settings must not contain tokens");
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
+test("new-style boolean rotation values in a legacy file are honoured", () => {
+  const normalized = normalizeSettings({ rotation: { roundRobin: true } });
+  assert.equal(normalized.rotation.roundRobin, true);
+  assert.equal(normalized.rotation.quotaFirst, false);
 });
 
 test("a corrupt settings file falls back to defaults instead of throwing", async () => {
@@ -74,10 +76,54 @@ test("a corrupt settings file falls back to defaults instead of throwing", async
   try {
     await writeFile(file, "{ not json", "utf8");
     const settings = await readSettings({ file });
-    assert.equal(settings.rotation.strategy, "preferred");
+    assert.equal(settings.rotation.roundRobin, false);
+    assert.equal(settings.rotation.quotaFirst, false);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("magpie options override legacy rotation values, quota-first wins a tie", async () => {
+  invalidateRotationCache();
+  setMagpieOptionsApi({
+    option(provider, key) {
+      if (key === "round-robin") return true;
+      if (key === "quota-first") return true;
+      return undefined;
+    },
+  });
+  try {
+    const rotation = await resolveRotationSettings("gptfree-pool", {
+      readLegacy: async () => createDefaultSettings(),
+    });
+    assert.equal(rotation.quotaFirst, true);
+    assert.equal(rotation.roundRobin, false, "mutual exclusion: quota-first wins");
+    assert.equal(rotation.strategy, "quotaFirst");
+  } finally {
+    setMagpieOptionsApi(null);
+    invalidateRotationCache();
+  }
+});
+
+test("without magpie hosting, legacy file values drive the rotation resolution", async () => {
+  invalidateRotationCache();
+  setMagpieOptionsApi(null);
+  const rotation = await resolveRotationSettings("gptfree-pool", {
+    readLegacy: async () => normalizeSettings({ rotation: { strategy: "roundRobin" } }),
+  });
+  assert.equal(rotation.roundRobin, true);
+  assert.equal(rotation.strategy, "roundRobin");
+  invalidateRotationCache();
+});
+
+test("quota-sweep master switch defaults on and honours the magpie option", () => {
+  setMagpieOptionsApi(null);
+  assert.equal(quotaSweepEnabled("gptfree-pool"), true);
+  setMagpieOptionsApi({ option: (_p, key) => (key === "quota-sweep" ? false : undefined) });
+  assert.equal(quotaSweepEnabled("gptfree-pool"), false);
+  setMagpieOptionsApi({ option: (_p, key) => (key === "quota-sweep" ? true : undefined) });
+  assert.equal(quotaSweepEnabled("gptfree-pool"), true);
+  setMagpieOptionsApi(null);
 });
 
 // --- scheduled sweep -----------------------------------------------------
@@ -238,135 +284,6 @@ test("skipRateLimited=false keeps the parked account in place", () => {
   assert.equal(ordered.length, 2);
 });
 
-// --- rotation ordering through the GUI service ---------------------------
-
-/** Same shape as gui.test.mjs's harness: fetch the page, reuse its capability. */
-async function openService(options = {}) {
-  const service = createGuiService({ port: 0, ...options });
-  const address = await service.listen();
-  const base = "http://127.0.0.1:" + address.port + "/";
-  const entry = await fetch(base + "ui");
-  const html = await entry.text();
-  const token = html.match(/meta name="gptfree-session" content="([0-9a-f]{64})"/)?.[1];
-  assert.ok(token, "page capability issued");
-  const api = async (route, body) => {
-    const headers = { Origin: "null", "X-GPTFree-Session": token };
-    if (body !== undefined) headers["Content-Type"] = "application/json";
-    const response = await fetch(base + "api/" + route, {
-      method: body === undefined ? "GET" : "POST",
-      headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-    const json = await response.json();
-    assert.equal(response.status, 200, JSON.stringify(json));
-    return json;
-  };
-  return { service, api, close: () => service.close() };
-}
-
-test("GUI settings endpoint saves the strategy and reports sweep status", async () => {
-  const dir = await tempDir("gui-settings");
-  const harness = await openService({
-    poolRead: async () => [],
-    statsStore: createInMemoryStatsStore(),
-    sessionFile: false,
-    settingsFile: join(dir, "pool-settings.json"),
-    eventsFile: join(dir, "pool-events.jsonl"),
-    startSweep: null,
-  });
-  try {
-    const saved = await harness.api("settings", {
-      rotation: { strategy: "quotaFirst", skipRateLimited: true },
-      sweep: { intervalMinutes: 15 },
-    });
-    assert.equal(saved.settings.rotation.strategy, "quotaFirst");
-    assert.equal(saved.settings.sweep.intervalMinutes, 15);
-    assert.ok(Array.isArray(saved.strategies));
-    assert.ok(saved.strategies.some((s) => s.id === "quotaFirst"));
-
-    const readBack = await harness.api("settings");
-    assert.equal(readBack.settings.rotation.strategy, "quotaFirst");
-  } finally {
-    await harness.close();
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test("GUI logs endpoint returns newest-last events and honours the limit", async () => {
-  const dir = await tempDir("gui-logs");
-  const eventsFile = join(dir, "pool-events.jsonl");
-  const lines = Array.from({ length: 12 }, (_, i) =>
-    JSON.stringify({ t: new Date().toISOString(), event: "image_call", slot: `s${i}`, ok: i % 2 === 0 }));
-  await writeFile(eventsFile, lines.join("\n") + "\n", "utf8");
-
-  const harness = await openService({
-    poolRead: async () => [],
-    statsStore: createInMemoryStatsStore(),
-    sessionFile: false,
-    settingsFile: join(dir, "pool-settings.json"),
-    eventsFile,
-    startSweep: null,
-  });
-  try {
-    const data = await harness.api("logs?limit=5");
-    assert.equal(data.events.length, 5);
-    assert.equal(data.events[4].slot, "s11");
-    assert.ok(!JSON.stringify(data).includes("@"));
-  } finally {
-    await harness.close();
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test("GUI logs endpoint tolerates a missing log file", async () => {
-  const dir = await tempDir("gui-logs-missing");
-  const harness = await openService({
-    poolRead: async () => [],
-    statsStore: createInMemoryStatsStore(),
-    sessionFile: false,
-    settingsFile: join(dir, "pool-settings.json"),
-    eventsFile: join(dir, "does-not-exist.jsonl"),
-    startSweep: null,
-  });
-  try {
-    const data = await harness.api("logs");
-    assert.deepEqual(data.events, []);
-  } finally {
-    await harness.close();
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test("GUI sweep endpoint runs one pass over the pool", async () => {
-  const dir = await tempDir("gui-sweep");
-  let probed = 0;
-  const harness = await openService({
-    poolRead: async () => [{ email: "a@example.com", accessToken: "", password: "p", totp: "t" }],
-    statsStore: createInMemoryStatsStore(),
-    sessionFile: false,
-    settingsFile: join(dir, "pool-settings.json"),
-    eventsFile: join(dir, "pool-events.jsonl"),
-    probeQuota: async () => { probed++; return { ok: true, imageQuota: 7, rateLimited: false }; },
-    startSweep: ({ probe, record }) => ({
-      isRunning: () => false,
-      stop() {},
-      runNow: () => runQuotaSweep({
-        poolRead: async () => [{ email: "a@example.com" }],
-        probe,
-        record,
-      }),
-    }),
-  });
-  try {
-    const summary = await harness.api("sweep/run", {});
-    assert.equal(summary.checked, 1);
-    assert.equal(probed, 1);
-  } finally {
-    await harness.close();
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
 test("roundRobin rotates starting accounts even when a preferredSlot is pinned", () => {
   const accounts = [
     { email: "one@example.com" },
@@ -463,5 +380,3 @@ test("startQuotaSweep runNow tracks running state, clears previous timer, and ho
   assert.equal(result.aborted, true);
   assert.ok(cleared >= 1);
 });
-
-// --- helpers -------------------------------------------------------------

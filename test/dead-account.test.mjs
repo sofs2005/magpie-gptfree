@@ -346,3 +346,89 @@ test("summarizePoolStats surfaces dead status, reason and count", async () => {
   const liveRow = summary.accounts.find((a) => a.slotTag === accountSlotTag("gui-live@example.com"));
   assert.notEqual(liveRow.quotaStatus, "dead");
 });
+
+// --- re-import revival (deadAt must not survive a successful re-import) ---------
+
+test("re-importing a dead account via full login clears the dead marker", async () => {
+  const { importOneAccount } = await import("../lib/auth-import.mjs");
+  const store = createInMemoryStatsStore();
+  const email = "reimport-login@example.com";
+  await markAccountDead(email, "account_deactivated", { statsStore: store });
+  assert.equal(isAccountDead(email, await readPoolStats({ statsStore: store })), true);
+
+  const account = { email, password: "p", totp: seed, kind: "credentials" };
+  const { record } = await importOneAccount(account, {
+    statsStore: store,
+    login: async () => ({ tokens: { access: jwt(7200, email) } }),
+    verifyToken: async () => ({ accepted: true }),
+    savePool: async () => {},
+  });
+  assert.ok(record);
+  // noteAlive is fire-and-forget: give the microtask queue a turn.
+  for (let i = 0; i < 50; i++) {
+    const stats = await readPoolStats({ statsStore: store });
+    if (!isAccountDead(email, stats)) break;
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.equal(isAccountDead(email, await readPoolStats({ statsStore: store })), false);
+});
+
+test("re-importing a dead account via token reuse also clears the dead marker", async () => {
+  const { importOneAccount } = await import("../lib/auth-import.mjs");
+  const store = createInMemoryStatsStore();
+  const email = "reimport-token@example.com";
+  await markAccountDead(email, "account_deactivated", { statsStore: store });
+
+  const account = {
+    email, password: "p", totp: seed,
+    kind: "access_token", tokenState: "unexpired_unverified",
+    accessToken: jwt(7200, email),
+  };
+  const { record } = await importOneAccount(account, {
+    statsStore: store,
+    verifyToken: async () => ({ accepted: true }),
+    savePool: async () => {},
+    login: async () => { throw new Error("must not be called on token reuse"); },
+  });
+  assert.ok(record);
+  for (let i = 0; i < 50; i++) {
+    const stats = await readPoolStats({ statsStore: store });
+    if (!isAccountDead(email, stats)) break;
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.equal(isAccountDead(email, await readPoolStats({ statsStore: store })), false);
+});
+
+test("a revived account returns to rotation order after re-import", async () => {
+  const { importOneAccount } = await import("../lib/auth-import.mjs");
+  const store = createInMemoryStatsStore();
+  const email = "rot-revive@example.com";
+  const liveEmail = "rot-live@example.com";
+  // Give the dead account positive quota then kill it: it is excluded.
+  await recordQuotaCheck({ email, quota: 9 }, { statsStore: store });
+  await recordQuotaCheck({ email: liveEmail, quota: 1 }, { statsStore: store });
+  await markAccountDead(email, "account_deactivated", { statsStore: store });
+
+  const accounts = [acct(email), acct(liveEmail)];
+  let stats = await readPoolStats({ statsStore: store });
+  let rotated = rotateAccountsForTest(accounts, stats, { strategy: "roundRobin" });
+  assert.equal(rotated.length, 1, "dead account is excluded from rotation");
+  assert.equal(rotated[0].email, liveEmail);
+
+  // Re-import succeeds → dead marker cleared → rotation includes it again.
+  await importOneAccount({ email, password: "p", totp: seed, kind: "credentials" }, {
+    statsStore: store,
+    login: async () => ({ tokens: { access: jwt(7200, email) } }),
+    verifyToken: async () => ({ accepted: true }),
+    savePool: async () => {},
+  });
+  for (let i = 0; i < 50; i++) {
+    stats = await readPoolStats({ statsStore: store });
+    if (!isAccountDead(email, stats)) break;
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  stats = await readPoolStats({ statsStore: store });
+  rotated = rotateAccountsForTest(accounts, stats, { strategy: "roundRobin" });
+  assert.equal(rotated.length, 2, "revived account returns to rotation");
+  assert.ok(rotated.some((a) => a.email === email));
+});
