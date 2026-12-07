@@ -1,7 +1,8 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import {
-  parseAccounts, splitAccountLine, accessTokenState, totpCode, safeAccountName, validateProxyUrl,
+  parseAccounts, splitAccountLine, accessTokenState, renewalDue, RENEW_AHEAD_SECS, totpCode,
+  safeAccountName, validateProxyUrl,
 } from "../lib/credentials.mjs";
 
 const SEED = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
@@ -105,4 +106,36 @@ test("supports two fields as legacy input but never mistakes a link for TOTP", (
 test("caps total account count to avoid unbounded batch", () => {
   const raw = Array.from({ length: 101 }, (_, i) => `a${i}@example.com----p----${SEED}`).join("\n");
   assert.throws(() => parseAccounts(raw), /100/);
+});
+
+test("renewalDue asks for renewal ahead of the expiry, not after it", () => {
+  const now = Date.now();
+  const at = (secsFromNow) => jwt(Math.floor(now / 1000) + secsFromNow);
+  // A token with an hour left is left alone.
+  assert.equal(renewalDue(at(3600), { now }).due, false);
+  // Less than RENEW_AHEAD_SECS left: replaced now, while it still works.
+  assert.equal(renewalDue(at(RENEW_AHEAD_SECS - 60), { now }).due, true);
+  assert.equal(renewalDue(at(RENEW_AHEAD_SECS - 60), { now }).reason, "expiring");
+  // Just outside the window: still not due, so a token is spent for its life.
+  assert.equal(renewalDue(at(RENEW_AHEAD_SECS + 60), { now }).due, false);
+  // Already gone: due, as it always was.
+  assert.equal(renewalDue(at(-60), { now }).due, true);
+  // Nothing to count down (unreadable or no exp): only an unreadable token is
+  // renewed blind, and events decides that — this one is not.
+  assert.equal(renewalDue("eyJhbGci-no-dot", { now }).due, true);
+  const noExp = [
+    Buffer.from(JSON.stringify({ alg: "RS256" })).toString("base64url"),
+    Buffer.from(JSON.stringify({ sub: "test" })).toString("base64url"),
+    "signature",
+  ].join(".");
+  assert.equal(renewalDue(noExp, { now }).due, false);
+  assert.equal(renewalDue(noExp, { now }).leftSecs, null);
+});
+
+test("renewalDue does not weaken accessTokenState for the callers that judge by state", () => {
+  const now = Date.now();
+  const soon = jwt(Math.floor(now / 1000) + RENEW_AHEAD_SECS - 60);
+  // The old rule still calls it usable; only the new one renews early.
+  assert.equal(accessTokenState(soon, now).state, "unexpired_unverified");
+  assert.equal(renewalDue(soon, { now }).due, true);
 });

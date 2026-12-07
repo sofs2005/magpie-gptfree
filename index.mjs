@@ -40,7 +40,7 @@ import {
   makeAccountPersist,
   rowToAccount,
 } from "./lib/pool-accounts.mjs";
-import { accessTokenState } from "./lib/credentials.mjs";
+import { renewalDue } from "./lib/credentials.mjs";
 import { webOAuthMethod } from "./lib/provider-native-signin.mjs";
 
 let sharedClient = null;
@@ -151,8 +151,10 @@ function startPoolSweep(ctx) {
     // would hit the wrong account). Flag and let the usage hook renew.
     onAccount: async (row, outcome) => {
       try {
-        if (row?.source === "auth-row" &&
-            accessTokenState(row?.accessToken).state !== "unexpired_unverified") {
+        // Flag a token that is expired or close enough to be replaced; the
+        // usage hook does the renewal itself (in scope, so the writeback
+        // lands on the right account).
+        if (row?.source === "auth-row" && renewalDue(row?.accessToken).due) {
           await markNeedsRenewal(row.email, true, {});
         } else if (outcome?.ok === true && row?.email) {
           await markNeedsRenewal(row.email, false, {});
@@ -331,7 +333,11 @@ export const GPTFreePoolPlugin = async (ctx = {}) => {
         // 封顶；连续 5 次失败彻底停手，只有用户重新导入才复位。终态错误
         // （账号被停用）由 renewAccount 内部的 markAccountDead 原路径处理，
         // 不计入这里的失败计数 —— 死账号提前在上面已被拦下。
-        const tokenExpired = accessTokenState(account.accessToken).state !== "unexpired_unverified";
+        // Renewal runs ahead of the expiry, not after it: a token with less
+        // than RENEW_AHEAD_SECS left is replaced now, so the request that
+        // would have been the first to notice is never refused.
+        const renewal = renewalDue(account.accessToken);
+        const tokenExpired = renewal.due;
         const flagged = cached?.needsRenewal === true;
         const backoff = renewalBackoffState(account.email, stats);
         if ((tokenExpired || flagged) && account.source === "auth-row") {
