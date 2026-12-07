@@ -1,0 +1,49 @@
+sequenceDiagram
+    participant IMP as importer.mjs
+    participant DSH as dsh-http-auth.mjs
+    participant AW as auth_worker.py
+    participant AUTH as auth.openai.com
+    participant CGPT as chatgpt.com
+    participant VAULT as pool-vault.mjs
+
+    IMP->>DSH: loginHTTPAccount(account)
+    DSH->>AW: spawn stdin {action:authenticate,...}
+    AW->>AUTH: GET authorize (platform client, max_age=0)
+    AW->>AUTH: POST password/verify (+MFA)
+    AUTH-->>AW: continue_url + auth_code (SSO cookie 已种)
+    AW->>AUTH: POST oauth/token
+    AUTH-->>AW: platform access_token
+    Note over AW: SSO 接力（新增）
+    AW->>AUTH: GET authorize (web client_id, 无 max_age)
+    AUTH-->>AW: 302 → chatgpt.com callback (免密)
+    AW->>CGPT: 跟随重定向链
+    CGPT-->>AW: Set-Cookie session-token
+    AW-->>DSH: stdout {ok, access_token, session_cookie}
+    DSH-->>IMP: tokens + session_cookie
+    IMP->>VAULT: upsertPool(含 sessionCookie)
+
+    participant POOL as codex-pool.mjs
+    participant SR as session-renewal.mjs
+    participant SW as session_worker.py
+
+    POOL->>POOL: renewAccount: accessToken 过期
+    alt refreshToken 存在
+        POOL->>POOL: refreshCodexToken（现状）
+    else sessionCookie 存在且未熔断
+        POOL->>SR: refreshSessionToken(account)
+        SR->>SW: spawn {action:refresh_session}
+        SW->>CGPT: GET /api/auth/session (cookie+指纹+代理)
+        alt 200 + accessToken
+            CGPT-->>SW: accessToken + Set-Cookie 轮换
+            SW-->>SR: {ok, access_token, rotated_cookie}
+            SR->>VAULT: upsertPool 原子写入
+        else 401/403 失效
+            SR-->>POOL: unauthorized（failCount+1）
+            POOL->>DSH: 回退密码重登录
+        else CF/网络错误
+            SR-->>POOL: cf_challenge（退避）
+            POOL->>DSH: 回退密码路径
+        end
+    else 仅密码
+        POOL->>DSH: 密码重登录（现状）
+    end

@@ -1,0 +1,47 @@
+classDiagram
+    class PoolRecord {
+        +string email
+        +string password
+        +string totp
+        +string accessToken
+        +string refreshToken?
+        +string idToken?
+        +string authType?
+        +string planType?
+        +string sessionCookie?
+        +string sessionCookieAt?
+        +string sessionUA?
+        +string sessionMeta?
+        +string updatedAt
+    }
+    class SessionWorkerInput {
+        +string action
+        +string session_cookie
+        +string proxy
+        +string user_agent?
+    }
+    class SessionWorkerOutput {
+        +bool ok
+        +string access_token
+        +number expires_in?
+        +string rotated_cookie
+        +bool cookie_rotated
+        +string error?
+        +string error_kind?
+    }
+    class AuthWorkerOutput {
+        +bool ok
+        +string access_token
+        +string refresh_token
+        +string session_cookie?
+        +string session_capture?
+    }
+    class SessionRenewalJS {
+        +refreshSessionToken(account, opts) Promise
+        +parseSetCookies(headers) object
+        +mergeCookieString(oldStr, setCookies) string
+        +recordRenewalPath(email, path, ok) void
+    }
+    PoolRecord --> SessionWorkerInput : 输入派生
+    SessionWorkerOutput --> PoolRecord : 原子回写
+    SessionRenewalJS ..> SessionWorkerInput : spawn worker

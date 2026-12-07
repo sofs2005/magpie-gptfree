@@ -133,7 +133,7 @@ test("Codex CLI mode is disabled", async () => {
 
 test("DSH worker response is normalized and failures reject", async () => {
   assert.deepEqual(normalizeWorkerResult('{"ok":true,"access_token":"platform","refresh_token":"r"}'),
-    { access: "platform", refresh: "r", id: "" });
+    { access: "platform", refresh: "r", id: "", sessionCookie: "", sessionCapture: "skipped" });
   assert.throws(() => normalizeWorkerResult('{"ok":false,"error":"bad_password"}'), /bad_password/);
   assert.throws(() => normalizeWorkerResult("not json"), /无效数据/);
 });

@@ -311,7 +311,7 @@ def login_with_password_and_totp(email: str, password: str, totp_secret: str = "
     if not access_token:
         return {"ok": False, "error": "empty_access_token", "detail": token_data}
 
-    return {
+    result = {
         "ok": True,
         "email": email,
         "password": password,
@@ -321,6 +321,185 @@ def login_with_password_and_totp(email: str, password: str, totp_secret: str = "
         "id_token": str(token_data.get("id_token") or "").strip(),
         "expires_in": token_data.get("expires_in"),
     }
+
+    # ---- SSO relay: capture a chatgpt.com web session cookie while the
+    # auth.openai.com SSO cookie in this same session is still hot.  The
+    # second authorize deliberately omits max_age — forcing a fresh
+    # interactive login here would defeat the whole relay.
+    capture = capture_web_session(session, device_id, email=email, password=password)
+    result["session_cookie"] = capture.get("cookie") or ""
+    result["session_capture"] = capture.get("status") or "failed:unknown"
+    return result
+
+
+# Parameters confirmed live against chatgpt.com's next-auth signin endpoint
+# on 2026-12-07 (POST /api/auth/signin/openai → auth url query): the web
+# client is app_X8zY6vW2pQ9tR3dE7nK1jL5gH with this exact redirect_uri.
+WEB_OAUTH_CLIENT_ID = "app_X8zY6vW2pQ9tR3dE7nK1jL5gH"
+WEB_OAUTH_REDIRECT_URI = "https://chatgpt.com/api/auth/callback/openai"
+WEB_OAUTH_SCOPE = (
+    "openid email profile offline_access model.request model.read "
+    "organization.read organization.write"
+)
+WEB_OAUTH_AUDIENCE = "https://api.openai.com/v1"
+# Cookie names worth persisting for the renewal path.  Auth-domain cookies
+# (oai-sc, oai-did on .openai.com) are NOT stored — the renewal chain only
+# talks to chatgpt.com, so keeping them would widen the stored credential
+# surface for no benefit.
+SESSION_COOKIE_PREFIXES = (
+    "__Secure-authjs.session-token",
+    # NOT a template placeholder: this is the literal cookie name next-auth
+    # v4 minted ("__Secure-next-auth.session-token") before the authjs
+    # rename.  chatgpt.com migrated to authjs, but older captures can still
+    # carry the v4 name, so it stays in the preferred-ordering list.
+    "__Secure-next-auth.session-token",
+    "__Host-authjs.csrf-token",
+    "cf_clearance",
+)
+
+
+def _chatgpt_cookie_string(session) -> str:
+    """Serialize chatgpt.com-domain cookies from the jar, renewal-relevant ones first."""
+    pairs: dict[str, str] = {}
+    try:
+        for cookie in session.cookies.list():
+            domain = str(getattr(cookie, "domain", "") or "").lstrip(".")
+            if not domain or not (domain == "chatgpt.com" or domain.endswith(".chatgpt.com")):
+                continue
+            name = getattr(cookie, "name", None)
+            value = getattr(cookie, "value", None)
+            if not name or not value or len(name) > 128 or len(str(value)) > 8192:
+                continue
+            # Skip transient CF load-balancer/bot cookies — they are cheap
+            # to re-acquire and storing them implies an IP binding that the
+            # next exchange may not satisfy anyway.  cf_clearance IS kept:
+            # unlike __cf_bm it is a durable clearance pass.
+            if str(name).startswith(("__cf_bm", "__cflb", "_cfuvid")):
+                continue
+            pairs[str(name)] = str(value)
+    except Exception:
+        return ""
+    preferred = [n for n in SESSION_COOKIE_PREFIXES if n in pairs]
+    rest = sorted(n for n in pairs if n not in preferred)
+    ordered = preferred + rest
+    return "; ".join(f"{n}={pairs[n]}" for n in ordered)
+
+
+def capture_web_session(session, device_id: str, email: str = "", password: str = "") -> dict:
+    """SSO-relay a second authorize for the chatgpt.com web client.
+
+    The session already carries a hot auth.openai.com SSO cookie from the
+    password login that just finished, so the web-client authorize should
+    302 straight to chatgpt.com without re-asking credentials.  When the
+    relay is declined (login form / interaction required), fall back once
+    to a plain password verify — the session still carries partial state,
+    so this stays cheaper than a full re-login.  Any failure degrades to a
+    warning only: session capture is an enhancement, never a blocker.
+    """
+    auth_base = "https://auth.openai.com"
+
+    def authorize_url(challenge: str) -> str:
+        params = {
+            "issuer": auth_base,
+            "client_id": WEB_OAUTH_CLIENT_ID,
+            "audience": WEB_OAUTH_AUDIENCE,
+            "redirect_uri": WEB_OAUTH_REDIRECT_URI,
+            "device_id": device_id,
+            # No max_age — that is the whole point of the relay.
+            "scope": WEB_OAUTH_SCOPE,
+            "response_type": "code",
+            "response_mode": "query",
+            "state": secrets.token_urlsafe(32),
+            "nonce": secrets.token_urlsafe(32),
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+        }
+        return f"{auth_base}/api/accounts/authorize?{urlencode(params)}"
+
+    def follow() -> str:
+        """Run the authorize + redirect chain; return 'ok' or a failure tag."""
+        _, challenge = generate_pkce()
+        try:
+            resp = session.get(
+                authorize_url(challenge),
+                headers={"user-agent": USER_AGENT},
+                allow_redirects=True,
+                timeout=30,
+            )
+        except Exception:
+            return "network"
+        final_host = urlparse(str(resp.url or "")).netloc
+        cookie_str = _chatgpt_cookie_string(session)
+        if "chatgpt.com" in final_host and "session-token=" in cookie_str:
+            return "ok"
+        # Precise status classification: only genuine credential/interaction
+        # rejections may delete the caller's cookie downstream.  Transient
+        # server/rate-limit/unexpected outcomes must use non-credential tags
+        # so the JS side fails safe and keeps the old cookie.
+        if resp.status_code in (400, 401, 403):
+            return f"http_{resp.status_code}"
+        if resp.status_code == 429:
+            return "rate_limited"
+        if resp.status_code >= 500:
+            return f"server_error_{resp.status_code}"
+        if resp.status_code == 200 and "auth.openai.com" in final_host:
+            # 200 on an auth.openai.com login page means the SSO session was
+            # not accepted for this client — the relay path needs credentials.
+            return "interaction_required"
+        # Anything else (3xx stragglers, unexpected 2xx/4xx content, captcha
+        # walls with odd statuses) is unclassifiable: treat as transient.
+        return f"unexpected_{resp.status_code}"
+
+    if not requests or not generate_pkce:
+        return {"cookie": "", "status": "failed:dependencies"}
+
+    status = follow()
+    if status == "ok":
+        return {"cookie": _chatgpt_cookie_string(session), "status": "ok"}
+
+    if status == "interaction_required" and password:
+        # Fallback B2: replay the password inside the same session.  The
+        # account's MFA was satisfied moments ago, so no second challenge
+        # is expected here; if one appears we simply give up.
+        login_headers = {
+            "accept": "application/json",
+            "accept-language": "zh-CN,zh;q=0.9",
+            "content-type": "application/json",
+            "origin": auth_base,
+            "user-agent": USER_AGENT,
+            "sec-ch-ua": SEC_CH_UA,
+            "sec-ch-ua-mobile": SEC_CH_UA_MOBILE,
+            "sec-ch-ua-platform": SEC_CH_UA_PLATFORM,
+            "sec-fetch-dest": "empty",
+            "sec-fetch-mode": "cors",
+            "sec-fetch-site": "same-origin",
+            "referer": f"{auth_base}/email-verification",
+            "oai-device-id": device_id,
+        }
+        try:
+            if build_sentinel_token:
+                sentinel_val, oai_sc_val = build_sentinel_token(session, device_id, "password_verify")
+                login_headers["openai-sentinel-token"] = sentinel_val
+                if oai_sc_val:
+                    session.cookies.set("oai-sc", oai_sc_val, domain=".openai.com")
+        except Exception:
+            pass
+        try:
+            replay = session.post(
+                f"{auth_base}/api/accounts/password/verify",
+                headers=login_headers,
+                json={"password": password},
+                timeout=30,
+            )
+        except Exception:
+            return {"cookie": "", "status": "failed:replay_network"}
+        if replay.status_code == 200:
+            status = follow()
+            if status == "ok":
+                return {"cookie": _chatgpt_cookie_string(session), "status": "ok:password_replay"}
+        return {"cookie": "", "status": f"failed:replay_{replay.status_code}"}
+
+    return {"cookie": "", "status": f"failed:{status}"}
 
 
 def main() -> None:
@@ -348,7 +527,11 @@ def main() -> None:
             "ok": True, "access_token": value.get("access_token") or "",
             "refresh_token": value.get("refresh_token") or "",
             "id_token": value.get("id_token") or "",
-            "expires_in": value.get("expires_in")
+            "expires_in": value.get("expires_in"),
+            # Session capture is advisory: empty string + a status tag when
+            # the SSO relay did not produce a web session.  Never fatal.
+            "session_cookie": value.get("session_cookie") or "",
+            "session_capture": str(value.get("session_capture") or "skipped")[:80],
         }))
     except Exception:
         print(json.dumps({"ok": False, "error": "auth_worker_error"}))
