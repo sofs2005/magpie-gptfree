@@ -213,6 +213,15 @@ export const GPTFreePoolPlugin = async (ctx = {}) => {
         zh: "TXT 文件，每行一个账号：邮箱----密码----TOTP密钥（---- 为四个连字符）",
         "zh-TW": "TXT 檔案，每行一個帳號：郵箱----密碼----TOTP金鑰（---- 為四個連字號）",
       },
+      // Dedupe by the pool slot tag, not the display label: the label is
+      // metadata.email, and rows imported before the unmasking carry the
+      // masked form — matching on it would split one account in two. The
+      // slot is a hash of the raw email, stable across label styles.
+      same(a, b) {
+        const sa = a?.metadata?.poolSlot, sb = b?.metadata?.poolSlot;
+        if (typeof sa === "string" && sa && typeof sb === "string" && sb) return sa === sb;
+        return undefined;
+      },
       async import(texts, { signal } = {}) {
         return importAccountTexts(texts, { signal });
       },

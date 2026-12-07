@@ -5,7 +5,7 @@
 > 不装环境、不跑浏览器、不用改配置。填个仓库地址，把账号文本粘进去，剩下的插件自己干。
 
 [![license](https://img.shields.io/badge/license-MIT-16845c)](./package.json)
-[![version](https://img.shields.io/badge/version-0.13.1-a36207)](./package.json)
+[![version](https://img.shields.io/badge/version-0.13.2-a36207)](./package.json)
 
 ---
 
@@ -125,7 +125,7 @@ https://github.com/sofs2005/magpie-gptfree
 号池里至少要有 1 个可用账号，图片模型才会出现在模型列表里。可用的图片模型有 `gpt-image-2`、`gpt-image-2.6`，其中 2.6 支持 GIF 动图输出。
 
 **Q：账号会泄露吗？**
-界面上只显示打码邮箱和槽位编号；密码、2FA、Token 只存在本机 magpie 的账号存储中，不写进配置、不进网页、不进日志（`plugin-auth.json` 与其他插件的 OAuth 凭证同级，都在本机磁盘上以明文保存——这一点和 magpie 里任何签过 OAuth 的插件一样，注意主机本身的访问权限）。
+界面显示完整邮箱 + 槽位编号（要不要打码用 magpie 自己的全局开关控制）；密码、2FA、Token 只存在本机 magpie 的账号存储中，不写进配置、不进网页、不进日志（`plugin-auth.json` 与其他插件的 OAuth 凭证同级，都在本机磁盘上以明文保存——这一点和 magpie 里任何签过 OAuth 的插件一样，注意主机本身的访问权限）。
 
 **Q：能不能只导入一个账号？**
 可以。单人用也完全没问题，只是没有故障转移的额外好处。

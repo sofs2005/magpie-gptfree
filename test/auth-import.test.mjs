@@ -46,7 +46,7 @@ test("auth.import admits parsed accounts as magpie success rows with poolSlot me
     assert.equal(row.metadata.poolSlot, accountSlotTag(email));
     assert.equal(row.metadata.email, formatAccountSlotLabel(email));
     // magpie dedups rows by metadata.email — never the raw email.
-    assert.ok(!row.metadata.email.includes(email.split("@")[0]));
+    assert.ok(row.metadata.email.includes(email), "row metadata keeps the full email — masking is magpie UI's job");
   }
   assert.equal(s.saved.length, 0, "auth.import never writes the vault any more");
 });
