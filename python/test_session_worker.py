@@ -56,12 +56,14 @@ class FakeCookie:
 class FakeCookieJar:
     def __init__(self):
         self._cookies = {}
+        # curl_cffi Cookies exposes .jar (iterable of cookie objects).
+        self.jar = self
 
     def set(self, name, value, domain="", path="/"):
         self._cookies[name] = FakeCookie(name, value, domain or ".chatgpt.com")
 
-    def list(self):
-        return list(self._cookies.values())
+    def __iter__(self):
+        return iter(list(self._cookies.values()))
 
 
 class FakeSession:
@@ -165,6 +167,67 @@ class CookieParsingTest(unittest.TestCase):
         ])
         merged, _ = session_worker.apply_set_cookies(base, headers)
         self.assertEqual(merged["a"], "rotated")
+
+    def test_shard_family_rotation_drops_stale_shards(self):
+        # next-auth chunks the oversized session token as name.0/name.1 —
+        # measured live 2026-12-07.  When a rotation arrives with FEWER
+        # shards, the stale higher shards must be dropped or the server-side
+        # reassembly concatenates garbage.
+        base = {
+            "__Secure-authjs.session-token.0": "old0",
+            "__Secure-authjs.session-token.1": "old1",
+            "__Secure-authjs.session-token.2": "old2",
+            "other": "keep",
+        }
+        headers = FakeHeaders([
+            ("set-cookie", "__Secure-authjs.session-token.0=new0; Path=/"),
+            ("set-cookie", "__Secure-authjs.session-token.1=new1; Path=/"),
+        ])
+        merged, rotated = session_worker.apply_set_cookies(base, headers)
+        self.assertTrue(rotated)
+        self.assertEqual(merged["__Secure-authjs.session-token.0"], "new0")
+        self.assertEqual(merged["__Secure-authjs.session-token.1"], "new1")
+        self.assertNotIn("__Secure-authjs.session-token.2", merged)
+        self.assertEqual(merged["other"], "keep")
+
+    def test_shard_family_rotation_growth_is_fine(self):
+        base = {"__Secure-authjs.session-token.0": "old0"}
+        headers = FakeHeaders([
+            ("set-cookie", "__Secure-authjs.session-token.0=new0; Path=/"),
+            ("set-cookie", "__Secure-authjs.session-token.1=new1; Path=/"),
+            ("set-cookie", "__Secure-authjs.session-token.2=new2; Path=/"),
+        ])
+        merged, rotated = session_worker.apply_set_cookies(base, headers)
+        self.assertTrue(rotated)
+        self.assertEqual(merged["__Secure-authjs.session-token.2"], "new2")
+
+    def test_bare_name_replacing_shards_drops_them(self):
+        # Server un-chunks on rotation (shorter token): bare name arrives
+        # while the snapshot holds shards — the shards must go.
+        base = {
+            "__Secure-authjs.session-token.0": "old0",
+            "__Secure-authjs.session-token.1": "old1",
+        }
+        headers = FakeHeaders([
+            ("set-cookie", "__Secure-authjs.session-token=whole; Path=/"),
+        ])
+        merged, rotated = session_worker.apply_set_cookies(base, headers)
+        self.assertTrue(rotated)
+        self.assertEqual(merged["__Secure-authjs.session-token"], "whole")
+        self.assertNotIn("__Secure-authjs.session-token.0", merged)
+        self.assertNotIn("__Secure-authjs.session-token.1", merged)
+
+    def test_unrelated_dotted_cookie_names_untouched(self):
+        # Only families the SERVER shard-writes get wholesale replacement;
+        # unrelated dotted names keep single-name merge semantics.
+        base = {"a.b.1": "keepme", "a.b": "base"}
+        headers = FakeHeaders([
+            ("set-cookie", "x.y.0=shard; Path=/"),
+        ])
+        merged, _ = session_worker.apply_set_cookies(base, headers)
+        self.assertEqual(merged["a.b.1"], "keepme")
+        self.assertEqual(merged["a.b"], "base")
+        self.assertEqual(merged["x.y.0"], "shard")
 
 
 class RefreshSessionTest(unittest.TestCase):

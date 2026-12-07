@@ -358,11 +358,50 @@ SESSION_COOKIE_PREFIXES = (
 )
 
 
+import re as _re
+
+_SHARD_RE = _re.compile(r"^(?P<base>.+)\.(?P<idx>\d+)$")
+
+
+def _unshard(name: str) -> str:
+    """Strip a next-auth chunk suffix (``.0``/``.1``/…) from a cookie name.
+
+    next-auth splits oversized cookies into ``name.0``, ``name.1`` shards —
+    measured live on chatgpt.com 2026-12-07 (the session token arrives as
+    `__Secure-next-auth.session-token.0` + ``.1``).  Shards are independent cookie
+    NAMES on the wire; the server reassembles them.
+    """
+    match = _SHARD_RE.match(str(name or ""))
+    return match.group("base") if match else str(name or "")
+
+
+def has_session_cookie(session) -> bool:
+    """Whether the jar carries any chatgpt.com session-token cookie or shard."""
+    try:
+        for cookie in session.cookies.jar:
+            domain = str(getattr(cookie, "domain", "") or "").lstrip(".")
+            if not (domain == "chatgpt.com" or domain.endswith(".chatgpt.com")):
+                continue
+            base = _unshard(getattr(cookie, "name", "") or "")
+            if base in ("__Secure-authjs.session-token", "__Secure-next-auth.session-token"):
+                if getattr(cookie, "value", None):
+                    return True
+    except Exception:
+        pass
+    return False
+
+
 def _chatgpt_cookie_string(session) -> str:
-    """Serialize chatgpt.com-domain cookies from the jar, renewal-relevant ones first."""
+    """Serialize chatgpt.com-domain cookies from the jar, renewal-relevant ones first.
+
+    Sharded names (``…session-token.0``, ``…session-token.1``) are kept
+    verbatim: HTTP sends each shard as an independent cookie name and the
+    server reassembles them, so storing the shard names as-is round-trips
+    losslessly through session_worker.seed_cookie_jar.
+    """
     pairs: dict[str, str] = {}
     try:
-        for cookie in session.cookies.list():
+        for cookie in session.cookies.jar:
             domain = str(getattr(cookie, "domain", "") or "").lstrip(".")
             if not domain or not (domain == "chatgpt.com" or domain.endswith(".chatgpt.com")):
                 continue
@@ -380,17 +419,43 @@ def _chatgpt_cookie_string(session) -> str:
     except Exception:
         return ""
     preferred = [n for n in SESSION_COOKIE_PREFIXES if n in pairs]
-    rest = sorted(n for n in pairs if n not in preferred)
+    # Shard names for the preferred families sort right after the unsharded
+    # preferred names, keeping the serialized header stable and readable.
+    def _sort_key(n: str) -> tuple:
+        base = _unshard(n)
+        if base in SESSION_COOKIE_PREFIXES and n not in SESSION_COOKIE_PREFIXES:
+            return (SESSION_COOKIE_PREFIXES.index(base), 0, n)
+        if n in SESSION_COOKIE_PREFIXES:
+            return (SESSION_COOKIE_PREFIXES.index(n), 0, "")
+        return (len(SESSION_COOKIE_PREFIXES), 1, n)
+
+    rest = sorted((n for n in pairs if n not in preferred), key=_sort_key)
     ordered = preferred + rest
     return "; ".join(f"{n}={pairs[n]}" for n in ordered)
 
 
-def capture_web_session(session, device_id: str, email: str = "", password: str = "") -> dict:
-    """SSO-relay a second authorize for the chatgpt.com web client.
+CHATGPT_WEB_BASE = "https://chatgpt.com"
 
-    The session already carries a hot auth.openai.com SSO cookie from the
-    password login that just finished, so the web-client authorize should
-    302 straight to chatgpt.com without re-asking credentials.  When the
+
+def capture_web_session(session, device_id: str, email: str = "", password: str = "") -> dict:
+    """SSO-relay a chatgpt.com web session through next-auth's real handshake.
+
+    Live-measured 2026-12-07 (VT-01 confirmed): a hand-rolled authorize URL
+    for the web client is rejected with 400 invalid_authorize_request.  The
+    only working chain is chatgpt.com's own next-auth handshake, whose
+    server-generated authorize URL carries the state/code_challenge pair
+    that the callback's cookies are bound to:
+
+      1. GET  chatgpt.com/api/auth/csrf            -> csrfToken (+ cookie)
+      2. POST chatgpt.com/api/auth/signin/openai   -> {"url": authorize_url}
+         (form-encoded csrfToken/callbackUrl/json=true)
+      3. GET  <authorize_url> + &login_hint=<email> — the hot auth.openai.com
+         SSO session from the password login makes this 307 straight through
+         the callback into chatgpt.com, planting the session-token cookies
+         (sharded as ``…session-token.0`` / ``.1``).
+
+    Without login_hint the SSO session 302s to /choose-an-account, an HTML
+    picker no HTTP client can complete — the hint is mandatory.  When the
     relay is declined (login form / interaction required), fall back once
     to a plain password verify — the session still carries partial state,
     so this stays cheaper than a full re-login.  Any failure degrades to a
@@ -398,39 +463,115 @@ def capture_web_session(session, device_id: str, email: str = "", password: str 
     """
     auth_base = "https://auth.openai.com"
 
-    def authorize_url(challenge: str) -> str:
-        params = {
-            "issuer": auth_base,
-            "client_id": WEB_OAUTH_CLIENT_ID,
-            "audience": WEB_OAUTH_AUDIENCE,
-            "redirect_uri": WEB_OAUTH_REDIRECT_URI,
-            "device_id": device_id,
-            # No max_age — that is the whole point of the relay.
-            "scope": WEB_OAUTH_SCOPE,
-            "response_type": "code",
-            "response_mode": "query",
-            "state": secrets.token_urlsafe(32),
-            "nonce": secrets.token_urlsafe(32),
-            "code_challenge": challenge,
-            "code_challenge_method": "S256",
-        }
-        return f"{auth_base}/api/accounts/authorize?{urlencode(params)}"
+    def handshake() -> tuple[str, str]:
+        """Run warmup + csrf + signin; return (authorize_url, failure_tag)."""
+        # Warm-up navigation: a real browser arrives at chatgpt.com before
+        # any next-auth XHR.  Measured live 2026-12-07: without it the csrf
+        # endpoint intermittently answers a Cloudflare 403 HTML challenge.
+        # The warmup response itself is allowed to be a 403/302 — what
+        # matters is the cf_clearance/edge cookies it may plant.
+        try:
+            session.get(
+                f"{CHATGPT_WEB_BASE}/",
+                headers={
+                    "user-agent": USER_AGENT,
+                    "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+                    "accept-language": "en-US,en;q=0.9",
+                    "sec-fetch-dest": "document",
+                    "sec-fetch-mode": "navigate",
+                    "sec-fetch-site": "none",
+                    "upgrade-insecure-requests": "1",
+                },
+                timeout=30,
+            )
+        except Exception:
+            pass  # Warmup failure is not fatal — csrf may still succeed.
+        try:
+            csrf_resp = session.get(
+                f"{CHATGPT_WEB_BASE}/api/auth/csrf",
+                headers={
+                    "user-agent": USER_AGENT,
+                    "accept": "application/json",
+                    "referer": f"{CHATGPT_WEB_BASE}/",
+                    "sec-fetch-dest": "empty",
+                    "sec-fetch-mode": "cors",
+                    "sec-fetch-site": "same-origin",
+                },
+                timeout=30,
+            )
+        except Exception:
+            return "", "network"
+        if csrf_resp.status_code == 429:
+            return "", "rate_limited"
+        if csrf_resp.status_code >= 500:
+            return "", f"server_error_{csrf_resp.status_code}"
+        if csrf_resp.status_code != 200:
+            return "", f"csrf_{csrf_resp.status_code}"
+        try:
+            csrf_token = str((csrf_resp.json() or {}).get("csrfToken") or "").strip()
+        except Exception:
+            csrf_token = ""
+        if not csrf_token:
+            return "", "csrf_missing"
 
-    def follow() -> str:
-        """Run the authorize + redirect chain; return 'ok' or a failure tag."""
-        _, challenge = generate_pkce()
+        signin_headers = {
+            "accept": "*/*",
+            "content-type": "application/x-www-form-urlencoded",
+            "origin": CHATGPT_WEB_BASE,
+            "referer": f"{CHATGPT_WEB_BASE}/",
+            "user-agent": USER_AGENT,
+            "sec-ch-ua": SEC_CH_UA,
+            "sec-ch-ua-mobile": SEC_CH_UA_MOBILE,
+            "sec-ch-ua-platform": SEC_CH_UA_PLATFORM,
+        }
+        try:
+            signin_resp = session.post(
+                f"{CHATGPT_WEB_BASE}/api/auth/signin/openai",
+                headers=signin_headers,
+                data={
+                    "csrfToken": csrf_token,
+                    "callbackUrl": CHATGPT_WEB_BASE,
+                    "json": "true",
+                },
+                timeout=30,
+            )
+        except Exception:
+            return "", "network"
+        if signin_resp.status_code == 429:
+            return "", "rate_limited"
+        if signin_resp.status_code >= 500:
+            return "", f"server_error_{signin_resp.status_code}"
+        if signin_resp.status_code != 200:
+            return "", f"signin_{signin_resp.status_code}"
+        try:
+            url = str((signin_resp.json() or {}).get("url") or "").strip()
+        except Exception:
+            url = ""
+        if not url:
+            return "", "signin_no_url"
+        if "auth.openai.com" not in urlparse(url).netloc:
+            # The server must send us to auth.openai.com; anything else is
+            # unclassifiable — never follow an arbitrary host with these cookies.
+            return "", "signin_url_unexpected"
+        return url, ""
+
+    def follow(url: str) -> str:
+        """GET the server-issued authorize URL (+login_hint); return status tag."""
+        if email:
+            sep = "&" if "?" in url else "?"
+            url = url + sep + urlencode({"login_hint": email})
         try:
             resp = session.get(
-                authorize_url(challenge),
+                url,
                 headers={"user-agent": USER_AGENT},
                 allow_redirects=True,
                 timeout=30,
             )
         except Exception:
             return "network"
-        final_host = urlparse(str(resp.url or "")).netloc
-        cookie_str = _chatgpt_cookie_string(session)
-        if "chatgpt.com" in final_host and "session-token=" in cookie_str:
+        final_url = str(resp.url or "")
+        final_host = urlparse(final_url).netloc
+        if "chatgpt.com" in final_host and has_session_cookie(session):
             return "ok"
         # Precise status classification: only genuine credential/interaction
         # rejections may delete the caller's cookie downstream.  Transient
@@ -443,17 +584,27 @@ def capture_web_session(session, device_id: str, email: str = "", password: str 
         if resp.status_code >= 500:
             return f"server_error_{resp.status_code}"
         if resp.status_code == 200 and "auth.openai.com" in final_host:
-            # 200 on an auth.openai.com login page means the SSO session was
-            # not accepted for this client — the relay path needs credentials.
+            # Ended on an auth.openai.com HTML page: either the login form
+            # or /choose-an-account (login_hint missing or unrecognized).
+            # Both mean the SSO session was NOT accepted — credentials are
+            # required, so the replay fallback applies.
             return "interaction_required"
-        # Anything else (3xx stragglers, unexpected 2xx/4xx content, captcha
-        # walls with odd statuses) is unclassifiable: treat as transient.
+        # Landing on chatgpt.com without a session cookie, 3xx stragglers,
+        # the /api/auth/error bounce (state/pkce cookie mismatch), captcha
+        # walls with odd statuses: unclassifiable — treat as transient.
         return f"unexpected_{resp.status_code}"
+
+    def run_chain() -> str:
+        """Full handshake + authorize chain; return 'ok' or a failure tag."""
+        url, err = handshake()
+        if err:
+            return err
+        return follow(url)
 
     if not requests or not generate_pkce:
         return {"cookie": "", "status": "failed:dependencies"}
 
-    status = follow()
+    status = run_chain()
     if status == "ok":
         return {"cookie": _chatgpt_cookie_string(session), "status": "ok"}
 
@@ -494,7 +645,7 @@ def capture_web_session(session, device_id: str, email: str = "", password: str 
         except Exception:
             return {"cookie": "", "status": "failed:replay_network"}
         if replay.status_code == 200:
-            status = follow()
+            status = run_chain()
             if status == "ok":
                 return {"cookie": _chatgpt_cookie_string(session), "status": "ok:password_replay"}
         return {"cookie": "", "status": f"failed:replay_{replay.status_code}"}

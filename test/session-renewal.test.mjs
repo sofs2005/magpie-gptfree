@@ -41,6 +41,22 @@ test("parseCookieString / mergeCookieString roundtrip and deletion", () => {
   assert.ok(!("a" in again));
 });
 
+test("sharded session-token cookie names round-trip verbatim", () => {
+  // next-auth chunks oversized cookies as name.0/name.1 — measured live on
+  // chatgpt.com 2026-12-07.  The JS side treats shard names as independent
+  // cookie names everywhere: parse, merge, redact and worker input.
+  const sharded = "__Secure-next-auth.session-token.0=p0; __Secure-next-auth.session-token.1=p1; cf_clearance=cf";
+  const parsed = parseCookieString(sharded);
+  assert.equal(parsed["__Secure-next-auth.session-token.0"], "p0");
+  assert.equal(parsed["__Secure-next-auth.session-token.1"], "p1");
+  const merged = mergeCookieString(sharded, { "__Secure-next-auth.session-token.1": "rotated1" });
+  const again = parseCookieString(merged);
+  assert.equal(again["__Secure-next-auth.session-token.0"], "p0");
+  assert.equal(again["__Secure-next-auth.session-token.1"], "rotated1");
+  const redacted = redactCookie(sharded);
+  assert.ok(!redacted.includes("=p0;") || redacted.includes("…"), "values must be redacted");
+});
+
 test("redaction keeps only front6/back4 and never leaks middles", () => {
   const redacted = redactSecret("abcdefghijklmnopqrstuvwxyz");
   assert.equal(redacted, "abcdef…wxyz");

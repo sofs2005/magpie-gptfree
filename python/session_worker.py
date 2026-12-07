@@ -80,7 +80,7 @@ def collect_chatgpt_cookies(session) -> dict:
     """Snapshot every chatgpt.com-domain cookie in the jar."""
     found: dict[str, str] = {}
     try:
-        for cookie in session.cookies.list():
+        for cookie in session.cookies.jar:
             domain = str(getattr(cookie, "domain", "") or "").lstrip(".")
             if domain and (domain == "chatgpt.com" or domain.endswith(".chatgpt.com")):
                 if getattr(cookie, "name", None) and getattr(cookie, "value", None):
@@ -90,8 +90,32 @@ def collect_chatgpt_cookies(session) -> dict:
     return found
 
 
+import re as _re
+
+_SHARD_RE = _re.compile(r"^(?P<base>.+\.)(?P<idx>\d+)$")
+
+
+def _shard_base(name: str) -> str:
+    """Base name of a next-auth chunked cookie, or '' when unsharded.
+
+    next-auth splits oversized cookies into ``name.0``, ``name.1`` shards —
+    measured live on chatgpt.com 2026-12-07: the session token arrives as
+    `__Secure-next-auth.session-token.0` + ``.1``.  Chunk count can CHANGE on rotation
+    (token length varies), so a family of shards must be replaced as a set.
+    """
+    match = _SHARD_RE.match(str(name or ""))
+    return match.group("base") if match else ""
+
+
 def apply_set_cookies(base: dict, headers) -> tuple[dict, bool]:
-    """Merge response Set-Cookie headers over the snapshot. Returns (merged, rotated)."""
+    """Merge response Set-Cookie headers over the snapshot. Returns (merged, rotated).
+
+    Shard-aware: when the server sets ANY shard of a chunked cookie family
+    (or the bare name of a family previously stored as shards), every stale
+    shard of that family in the base snapshot is dropped before applying —
+    otherwise an old ``name.2`` would survive a rotation to a two-shard token
+    and corrupt the reassembled value.
+    """
     rotated = False
     raw_headers: list[str] = []
     try:
@@ -103,7 +127,9 @@ def apply_set_cookies(base: dict, headers) -> tuple[dict, bool]:
                 raw_headers = [single]
         except Exception:
             raw_headers = []
-    merged = dict(base)
+    # First pass: parse all incoming operations so family detection sees
+    # the whole batch regardless of header ordering.
+    ops: list[tuple[str, object]] = []  # (name, morsel)
     for header in raw_headers:
         try:
             parsed = SimpleCookie()
@@ -111,16 +137,44 @@ def apply_set_cookies(base: dict, headers) -> tuple[dict, bool]:
         except Exception:
             continue
         for name, morsel in parsed.items():
-            value = morsel.value
-            if not name or len(name) > 128 or len(value) > 8192:
+            if not name or len(name) > 128 or len(str(morsel.value)) > 8192:
                 continue
-            if _morsel_is_deletion(morsel, value):
-                merged.pop(name, None)
+            ops.append((name, morsel))
+    # Determine which shard families are being rewritten.  Family keys are
+    # the bare base name (trailing dot stripped).  A family is rewritten
+    # when any incoming op is a shard ``X.N``, or the bare ``X`` while the
+    # base snapshot holds shards of X.
+    families: set[str] = set()
+    for name, morsel in ops:
+        if _morsel_is_deletion(morsel, morsel.value):
+            continue
+        shard_base = _shard_base(name)
+        if shard_base:
+            families.add(shard_base.rstrip("."))
+        elif any(_shard_base(k).rstrip(".") == name for k in base):
+            families.add(name)
+    merged = dict(base)
+    for fam in families:
+        for key in [k for k in merged if k != fam and _shard_base(k).rstrip(".") == fam]:
+            # Drop stale shards of this family — the incoming set replaces
+            # them wholesale.  (A pre-existing bare `fam` value stays until
+            # the op applies.)
+            del merged[key]
+            rotated = True
+    for name, morsel in ops:
+        value = morsel.value
+        if _morsel_is_deletion(morsel, value):
+            # Deletion of a family root also deletes every shard of it.
+            if name in merged:
                 rotated = True
-                continue
-            if merged.get(name) != value:
+                del merged[name]
+            for key in [k for k in merged if _shard_base(k).rstrip(".") == name]:
                 rotated = True
-            merged[name] = value
+                del merged[key]
+            continue
+        if merged.get(name) != value:
+            rotated = True
+        merged[name] = value
     return merged, rotated
 
 

@@ -1,7 +1,7 @@
 # magpie-gptfree Web Session 续期 — 系统架构设计
 
 > 作者：Bob（架构师） · 基于 PRD `docs/prd-session-renewal.md`
-> 状态：待工程师实现，含 2 项必做技术验证任务（VT-01/VT-02）
+> 状态：已实现；VT-01/VT-02 均实测通过（2026-12-07 第二轮，真实账号端到端，见 §5.x）
 
 ---
 
@@ -139,7 +139,7 @@ classDiagram
 
 #### 3.2 cookie 串格式约定
 
-- 存 **完整 cookie header 串**：`__Secure-next-auth.session-token=xxx; cf_clearance=yyy`（若存在），分号空格分隔，与 curl_cffi `session.cookies` 导出格式一致。
+- 存 **完整 cookie header 串**：`__Secure-next-auth.session-token.0=xxx; __Secure-next-auth.session-token.1=yyy; cf_clearance=zzz`（分片按原名原样存储——HTTP 层面分片就是独立 cookie 名，服务端自行拼接；若服务端未分片则是裸名 `__Secure-next-auth.session-token=xxx`），分号空格分隔，与 curl_cffi `session.cookies` 导出格式一致。
 - python worker 侧用简单解析重建 cookie jar，仅对 `.chatgpt.com` / `chatgpt.com` 域生效。
 - **不持久化 oai-sc、oai-did 等 auth.openai.com 域 cookie**——换票链路用不到，减少存储面。
 - `cf_clearance` 若响应中带出必须保留（与 IP 绑定）；单独存 `cf_clearance` 字段不必要，并入 cookie 串即可。
@@ -239,29 +239,38 @@ sequenceDiagram
 1. **VT-01（必修）**：chatgpt.com web OAuth client 参数确证。步骤：浏览器登录 chatgpt.com，DevTools Network 过滤 `authorize`，记录 client_id / redirect_uri / scope / 是否 PKCE；再用一个测试账号在 curl_cffi 中重放第二次 authorize，验证是否免密 302。预期产出：三组参数的确切值写入 `session_worker.py` 常量。若 SSO 不接力（返回登录页 HTML 而非 302），则采用方案 B1/B2（见 §1.1）。
 2. **VT-02（必修）**：web session 换出的 token 与 platform token 等价性。步骤：手工用浏览器 session cookie 调 `/api/auth/session` 取 token → 用 `verifyAccessToken`（`/backend-api/codex/models`）探测 → 再用 image_worker `check_image_quota` 探测。若 codex models 拒绝，则 session 换票 token 仅用于 web 链路（生图/文本），verify 改为 `probeAccountImageQuota` 探测。
 
-#### 5.x 技术验证结论（工程师 Alex 实测回填，2026-12-07）
+#### 5.x 技术验证结论（工程师 Alex 实测回填，2026-12-07，第二轮更新）
 
-**VT-01 — 参数确证：✅ 通过（实测证据）**；**SSO 接力免密 302：⚠️ 未能实测，按防御性实现+B2 降级内置**。
+**VT-01 — 参数确证 + SSO 接力免密链路：✅ 完整确证（真实账号端到端实测通过）**。
 
-实测方法：未登录态用 curl_cffi（chrome151 指纹）对 `https://chatgpt.com/api/auth/signin/openai` 发起 next-auth 标准 POST（csrfToken + callbackUrl），服务端返回 200 JSON，`url` 字段即真实 authorize 跳转地址。实测参数（与历史候选 `DRivsnm2Mu42T3KOpqdtwB3NYviHYzwD` **不同**，公开资料已过时）：
+第二轮实测（真实账号，密码+TOTP 均有效）推翻了第一轮的两个假设，务必以下列为准：
 
-- client_id：`app_X8zY6vW2pQ9tR3dE7nK1jL5gH`
-- redirect_uri：`https://chatgpt.com/api/auth/callback/openai`
-- scope：`openid email profile offline_access model.request model.read organization.read organization.write`
-- audience：`https://api.openai.com/v1`，PKCE S256，`code_challenge_method=S256`，**无 max_age**
-- 旁证：以该 client_id 构造 `/api/accounts/authorize`（无 SSO cookie）实测返回 302 → `/log-in-or-create-account?auth_page=…`，证明该 client 被 auth 端点正常受理（非法 client 会直接 400）。
-- 匿名 `/api/auth/session` 实测返回 `200 {}`（空 JSON），证实「cookie 无效时空对象」的判定启发式成立。
+1. **自拼 authorize URL 不可行**：按文档原方案向 `/api/accounts/authorize` 拼 issuer+nonce+response_mode+state+PKCE 返回 **400 invalid_authorize_request**。web 端真实端点是 `https://auth.openai.com/oauth/authorize`，且 state/code_challenge 必须由 chatgpt.com next-auth 服务端签发并绑定 cookie——**正确链路是复刻 next-auth 握手**：
+   ```
+   GET  chatgpt.com/                          （浏览器导航语义 warm-up，否则 csrf 间歇性 CF 403）
+   GET  chatgpt.com/api/auth/csrf             → csrfToken（同时种 cookie）
+   POST chatgpt.com/api/auth/signin/openai    （form: csrfToken/callbackUrl/json=true）
+        → {"url": "<服务端签发的 authorize url，含 state+code_challenge>"}
+   GET  <url>&login_hint=<email>              → 307 直跳 callback → 302 落地 chatgpt.com
+   ```
+   实测 authorize 精确参数集：`audience=https://api.openai.com/v1`、`ccaps=login_methods chatgpt_login_finalizer_v1`、`client_id=app_X8zY6vW2pQ9tR3dE7nK1jL5gH`、`code_challenge(+S256)`、`device_id`、`redirect_uri=https://chatgpt.com/api/auth/callback/openai`、`response_type=code`、`scope=openid email profile offline_access model.request model.read organization.read organization.write`、`state`。**无 nonce、无 response_mode、无 issuer**。
+2. **`login_hint=<email>` 必加**：不加则 302 到 `/choose-an-account` HTML 账户选择页，HTTP 客户端无法继续；加上后热 SSO session **307 直接跳 `chatgpt.com/api/auth/callback/openai` 带 code**——SSO 免密接力实锤成立。实现方式：握手拿到服务端 url 后直接 querystring 补丁 login_hint，实测有效。
+3. **session cookie 是分片的**：实际种下 `__Secure-next-auth.session-token.0` / `.1`（next-auth 超长 cookie 分片）。收集/存储/发送/轮换全部按分片原名处理——HTTP cookie header 里分片就是独立 cookie 名，服务端自行拼接，所以存储串原样保存 `name.0=v0; name.1=v1` 即可。**轮换合并语义：服务端下发某分片家族的任意成员（或裸名）时，该家族全部旧分片必须整体被新集合替换**——否则旧 `name.2` 残留会使服务端拼接错位（已在 `session_worker.apply_set_cookies` 实现并测试）。
+4. curl_cffi 注意点：`session.cookies` 无 `.list()` 方法，须迭代 `session.cookies.jar`；`cookies.set(name, value, domain=..., path=...)` 支持 domain/path kwargs。
 
-**未能完成完整 SSO 接力实测的原因**：甲方提供的技术验证账号（duck.com）实测密码验证通过、进入 mfa_challenge，但 TOTP 提交后服务端返回 `account_deactivated`（账号已被 OpenAI 停用/删除）。因此「热 SSO 会话下第二次 authorize 是否免密 302」没有真实证据。
+**VT-02 — token 等价性：✅ 通过（同一真实账号端到端）**。实测链路全绿：
 
-**工程决策（按文档降级授权执行）**：不阻塞实现。`auth_worker.capture_web_session` 按方案 A 实现完整接力，同时**内置方案 B2 降级**——relay 返回 interaction_required（登录页而非 302）时，利用同 session 内 MFA 刚满足的部分状态重放一次密码验证后重试 authorize；仍失败则 `session_capture=failed:*`，主登录链路不受影响（session 为增强而非必需）。这等价于"方案 A 优先 + B2 兜底"，B1（改用 web client 登录）未采用：它会牺牲 platform token 主链路，风险收益比不值得。
+- 登录 + 捕获：`session_capture=ok`，cookie 串约 4.9KB，含 `__Secure-next-auth.session-token.0/.1` 分片。
+- `session_worker refresh_session`：`ok=true`，返回新 access_token（JWT，含 `chatgpt_account_id` claim），`expires_in≈7776000`（90 天），`cookie_rotated=true`（服务端确实轮换，验证分片合并必要性）。
+- `verifyAccessToken` 等价探测 `GET /backend-api/codex/models?client_version=0.164.0`（Bearer + chatgpt-account-id 头）：**200**，返回正常 models catalog——web 换票 token 与 platform token 在 codex 链路等价。
+- `image_worker check_image_quota`：**ok=true**，返回 quota/restore_at/plan_type——生图链路等价。
 
-**VT-02 — token 等价性：⚠️ 未能实测（同一账号不可用）**。缓解：session 换出的 token 在 `renewAccount` 中仍先经 `verifyAccessToken` 实探测，未通过则透明回退密码路径，不会出现"信任半坏凭证"的状态。后续拿到可用账号应补做该项验证。
+第一轮备注（保留供溯源）：当时测试账号返回 `account_deactivated` 系账号本身问题，非链路问题；「自拼 authorize 400」当时未被识别，导致 B2 降级设计——现 B2 密码重放兜底保留但适配新握手流程（interaction_required 时重放密码验证后重跑握手链）。
 
-**网络环境备注**：实测本机**直连** chatgpt.com / auth.openai.com 可达（200），甲方所述 socks5h://…:2260 代理实测不通（超时）；验证脚本均在 /tmp，未入库。
+**网络环境备注**：实测本机**直连** chatgpt.com / auth.openai.com 可达（200），甲方所述 socks5h://…:2260 代理实测不通（超时）；验证脚本均在 /tmp，未入库，报告中不出现 cookie/token 明文。
 3. **OAuth 导入捕获简化决策**：web-oauth.mjs 走的是用户真实浏览器 + loopback 回调，插件侧拿不到浏览器 cookie jar。P1 简化方案：OAuth 导入成功后，若用户浏览器 jump链已结束，**用 password 路径没有、但 OAuth 有 refreshToken**——OAuth 账号本来就有 refreshToken 主链路，session 仅作备份。因此本期 P1 降级为：OAuth 账号**不主动捕获**，当 refreshToken 失效需密码重登且无密码时维持现状报错。若未来需要，可在回调页面注入 JS 读取（涉及用户浏览器，不推荐）。**此偏离 PRD R1.1 的字面要求，但作为架构师判断：OAuth 账号的 session 价值远低于 TXT 账号，捕获成本（浏览器自动化）远高于收益。已在风险节标注，供甲方复议。**
 4. 假设：`upsertPool` 的进程内串行队列 + `authQueue` 全局串行已足够保证原子性（单进程宿主）。多进程并发仍是既有风险（README 已声明不支持），不在本期扩大。
-5. 假设：cookie 轮换时 chatgpt.com 总会下发完整新 cookie 集；若只下发部分，`mergeCookieString` 按名覆盖合并。
+5. 假设：cookie 轮换时 chatgpt.com 总会下发完整新 cookie 集；分片家族（`name.0/.1/…`）按家族整体替换（已实测验证，`session_worker.apply_set_cookies` 实现），其余名字按名覆盖合并。
 
 ### 6. 风险
 
