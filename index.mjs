@@ -3,11 +3,11 @@
  * GUI entry runs in the plugin-host and serves its own sandboxed page.
  * Primary import & management live in the left-sidebar page (GPT号池).
  */
-import { CODEX_BASE, discoverPoolModels, poolFetch } from "./lib/codex-pool.mjs";
-import { checkWebImageQuota } from "./lib/chatgpt-web-image.mjs";
+import { CODEX_BASE, discoverPoolModels, poolFetch, probeAccountImageQuota } from "./lib/codex-pool.mjs";
 import { GUI_PORT, startGuiServer } from "./lib/gui-service.mjs";
 import { accountSlotTag, createPoolConnector, POOL_MARKER, POOL_PROVIDER } from "./lib/pool-connection.mjs";
-import { readPoolStats, recordQuotaCheck } from "./lib/pool-stats.mjs";
+import { readPoolStats } from "./lib/pool-stats.mjs";
+import { resolvePoolProxy } from "./lib/pool-settings.mjs";
 import { listPool } from "./lib/pool-vault.mjs";
 import { nativeImportMethod, webOAuthMethod } from "./lib/provider-native-signin.mjs";
 
@@ -134,38 +134,64 @@ export const GPTFreePoolPlugin = async (ctx = {}) => {
         const auth = await getAuth();
         const slot = slotFromAuth(auth);
         if (!slot) return { windows: [], error: "账号没有号池槽位" };
-        const accounts = await listPool().catch(() => []);
+        // Test seam: index.mjs has no DI surface of its own, so tests may
+        // override the vault read / probe through options without changing
+        // production behaviour.
+        const readAccounts = typeof options?.listPool === "function" ? options.listPool : listPool;
+        const probeFn = typeof options?.probeQuota === "function" ? options.probeQuota : probeAccountImageQuota;
+        const proxyFn = typeof options?.resolveProxy === "function" ? options.resolveProxy : resolvePoolProxy;
+        const statsOpts = options?.statsStore ? { statsStore: options.statsStore }
+          : typeof options?.statsFile === "string" ? { statsFile: options.statsFile }
+          : {};
+        const accounts = await readAccounts().catch(() => []);
         const account = accounts.find((item) => accountSlotTag(item.email) === slot);
         if (!account?.accessToken) return { windows: [], error: "这个账号不在号池里" };
 
-        const stats = await readPoolStats().catch(() => null);
+        const stats = await readPoolStats(statsOpts).catch(() => null);
         const cached = stats?.accounts?.[slot];
-        let quota = Number(cached?.imageQuota);
+        // imageQuota null means "unknown / unlimited plan" — Number(null)
+        // used to silently turn that into 0, displaying a fake "剩余 0 张".
+        let quota = typeof cached?.imageQuota === "number" && Number.isFinite(cached.imageQuota)
+          ? cached.imageQuota
+          : null;
         let resetsAt = cached?.restoreAt || null;
         let plan = cached?.planType || "";
         const resetMs = Date.parse(cached?.limitedUntil || resetsAt || "");
         const checkedMs = cached?.quotaCheckedAt ? Date.parse(cached.quotaCheckedAt) : 0;
 
-        const unknown = !Number.isFinite(quota);
+        const unknown = quota === null;
         const resetPassed = resetMs > 0 && Date.now() >= resetMs && !(checkedMs >= resetMs);
+        let refreshError = null;
         if (unknown || resetPassed) {
-          const read = await checkWebImageQuota({
-            accessToken: account.accessToken,
+          // The probe needs the same network path the rest of the pool uses:
+          // bare chatgpt.com is unreachable for users who must go through a
+          // proxy, and an expired access token must be re-authorized before
+          // asking, or the answer is a permanent 401. probeAccountImageQuota
+          // is exactly that full path (proxy resolution, renewAccount, stats
+          // recording), so reuse it rather than duplicating a parallel one.
+          const proxy = await proxyFn().catch(() => "");
+          const probe = await probeFn(account, {
+            proxy,
             signal: options?.signal,
+            ...statsOpts,
           }).catch((error) => ({ ok: false, error: String(error?.message || error) }));
-          if (read?.ok) {
-            quota = Number(read.quota) || 0;
-            resetsAt = read.restore_at || null;
-            plan = read.plan_type || plan;
-            await recordQuotaCheck({
-              email: account.email,
-              quota,
-              restoreAt: resetsAt,
-              hasImageLimit: read.has_image_limit ?? null,
-              planType: plan || null,
-            }).catch(() => {});
-          } else if (unknown) {
-            return { windows: [], error: String(read?.error || "额度查询失败").slice(0, 120) };
+          if (probe?.ok) {
+            quota = typeof probe.imageQuota === "number" ? probe.imageQuota : null;
+            resetsAt = probe.restoreAt || resetsAt;
+            plan = probe.planType || plan;
+          } else {
+            // Never swallow a failed refresh behind stale numbers: keep the
+            // cached windows (they may still be the best information) but
+            // tell the caller the refresh itself did not happen.
+            refreshError = "本次刷新失败：" + String(probe?.error || "额度查询失败").slice(0, 120);
+            try {
+              await sharedClient?.app?.log?.({
+                body: {
+                  service: "gptfree", level: "warn",
+                  message: `usage refresh failed for slot ${slot}: ${String(probe?.error || "").slice(0, 160)}`,
+                },
+              });
+            } catch {}
           }
         }
 
@@ -173,7 +199,9 @@ export const GPTFreePoolPlugin = async (ctx = {}) => {
         return {
           plan,
           user: account.email,
-          windows: Number.isFinite(quota) ? [{
+          // A null quota (unlimited or never confirmed) renders no balance
+          // window: inventing a number for it is how "剩余 25 张" froze.
+          windows: typeof quota === "number" ? [{
             name: "生图额度",
             balance: quota,
             unit: "张",
@@ -181,6 +209,7 @@ export const GPTFreePoolPlugin = async (ctx = {}) => {
             model: "image",
             ...(when ? { resetsAt: when } : {}),
           }] : [],
+          ...(refreshError ? { error: refreshError } : {}),
         };
       },
     },

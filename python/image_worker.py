@@ -1168,7 +1168,15 @@ class OpenAIWebImageClient:
         raise UpstreamHTTPError(context, status, body, retry_after=retry_after)
 
     @staticmethod
-    def extract_image_quota(limits_progress: Any) -> tuple[int, str | None, bool]:
+    def extract_image_quota(limits_progress: Any) -> tuple[int | None, str | None, bool]:
+        """Pull the image_gen allowance out of conversation init.
+
+        A missing image_gen feature means the account has no per-image
+        allowance in its plan response (or the shape is unknown) — NOT that
+        the allowance is exhausted. Reporting quota=0 for it used to park the
+        account in the pool forever; the unknown/unlimited case must stay a
+        null quota with has_image_limit=False.
+        """
         if isinstance(limits_progress, list):
             for item in limits_progress:
                 if isinstance(item, dict) and item.get("feature_name") == "image_gen":
@@ -1176,10 +1184,11 @@ class OpenAIWebImageClient:
                     try:
                         quota = max(0, int(raw_remaining if raw_remaining is not None else 0))
                     except (TypeError, ValueError):
-                        quota = 0
+                        # Unparseable "remaining" is unknown, not zero.
+                        quota = None
                     restore_at = str(item.get("reset_after") or "").strip() or None
                     return quota, restore_at, True
-        return 0, None, False
+        return None, None, False
 
     def check_image_quota(self, *, timezone_offset_min: int = -480) -> Dict[str, Any]:
         init_path = "/backend-api/conversation/init"

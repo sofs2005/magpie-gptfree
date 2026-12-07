@@ -544,7 +544,9 @@ class ImageWorkerUnitTests(unittest.TestCase):
         self.assertEqual(res["plan_type"], "free")
         self.assertEqual(res["default_model_slug"], "auto")
 
-        # 2. Missing image_gen entry defaults to quota 0 and keeps working even if accounts/check fails
+        # 2. Missing image_gen entry must NOT report quota 0: the account simply
+        # has no per-image allowance in its plan. A null quota keeps the pool
+        # from parking it forever; the failure of accounts/check is tolerated.
         def empty_limits_handler(method, url, kwargs):
             if method == "POST" and url.endswith("/conversation/init"):
                 return FakeResponse(json_data={"limits_progress": []})
@@ -555,9 +557,41 @@ class ImageWorkerUnitTests(unittest.TestCase):
             session=FakeSession(empty_limits_handler),
         )
         self.assertTrue(res_empty["ok"])
-        self.assertEqual(res_empty["quota"], 0)
+        self.assertIsNone(res_empty["quota"])
         self.assertFalse(res_empty["has_image_limit"])
         self.assertIsNone(res_empty["restore_at"])
+
+        # 2b. An image_gen entry with unparseable "remaining" is unknown, not 0.
+        def odd_remaining_handler(method, url, kwargs):
+            if method == "POST" and url.endswith("/conversation/init"):
+                return FakeResponse(json_data={
+                    "limits_progress": [{"feature_name": "image_gen", "remaining": "plenty"}],
+                })
+            return FakeResponse(status_code=200, json_data={"accounts": {}})
+
+        res_odd = image_worker.handle_payload(
+            {"action": "check_image_quota", "access_token": "tok-q2b"},
+            session=FakeSession(odd_remaining_handler),
+        )
+        self.assertTrue(res_odd["ok"])
+        self.assertIsNone(res_odd["quota"])
+        self.assertTrue(res_odd["has_image_limit"])
+
+        # 2c. A genuine 0 remaining must stay 0 (this is the real parked state).
+        def zero_handler(method, url, kwargs):
+            if method == "POST" and url.endswith("/conversation/init"):
+                return FakeResponse(json_data={
+                    "limits_progress": [{"feature_name": "image_gen", "remaining": 0, "reset_after": "2026-11-10T12:00:00+00:00"}],
+                })
+            return FakeResponse(status_code=200, json_data={"accounts": {}})
+
+        res_zero = image_worker.handle_payload(
+            {"action": "check_image_quota", "access_token": "tok-q2c"},
+            session=FakeSession(zero_handler),
+        )
+        self.assertTrue(res_zero["ok"])
+        self.assertEqual(res_zero["quota"], 0)
+        self.assertTrue(res_zero["has_image_limit"])
 
         # 3. HTTP 401 and JSON 429 retry_after extraction
         res_unauth = image_worker.handle_payload(
