@@ -35,13 +35,20 @@ test("auth.import admits parsed accounts as magpie success rows with poolSlot me
   for (const [i, email] of ["one@example.com", "two@example.com"].entries()) {
     const row = out[i];
     assert.equal(row.type, "success");
-    assert.equal(row.user, formatAccountSlotLabel(email));
-    assert.equal(row.key, POOL_MARKER);
+    // 原生化的 oauth 型行：凭证（access/refresh/expires/password/totp）随
+    // 行落盘 —— magpie save() 的 ...extra 全保留；不再有 user/key 字段，
+    // 也不再写 vault。
+    assert.equal(typeof row.access, "string");
+    assert.ok(row.access.length > 0);
+    assert.equal(row.refresh, "");
+    assert.equal(row.password, "pass");
+    assert.equal(row.totp, seed);
     assert.equal(row.metadata.poolSlot, accountSlotTag(email));
+    assert.equal(row.metadata.email, formatAccountSlotLabel(email));
     // magpie dedups rows by metadata.email — never the raw email.
     assert.ok(!row.metadata.email.includes(email.split("@")[0]));
   }
-  assert.equal(s.saved.length, 2);
+  assert.equal(s.saved.length, 0, "auth.import never writes the vault any more");
 });
 
 test("auth.import reports parse errors and login failures per line without blocking the batch", async () => {
@@ -98,9 +105,8 @@ test("the pool plugin declares auth.options switches and the native import hook"
     assert.equal(typeof plugin.auth.import, "function");
     assert.ok(Array.isArray(plugin.auth.options));
     const keys = plugin.auth.options.map((o) => o.key);
-    assert.deepEqual(keys.sort(), [
-      "quota-first", "quota-sweep", "respect-preferred-slot", "round-robin", "skip-rate-limited",
-    ]);
+    // 轮换四开关已删除（账号选择是 magpie 原生路由的职责）—— 只剩额度巡检。
+    assert.deepEqual(keys.sort(), ["quota-sweep"]);
     for (const option of plugin.auth.options) {
       assert.match(option.key, /^[a-z0-9_-]{1,40}$/);
       assert.equal(typeof option.label, "string");

@@ -1,47 +1,90 @@
 classDiagram
-    class PoolRecord {
-        +string email
+    %% ---- auth row（magpie plugin-auth.json 中的账号行对象） ----
+    class AuthRow {
+        +string type = "api"
+        +string key = POOL_MARKER
+        +string accountId = "脱敏邮箱 · slot"
+        +Object metadata
         +string password
         +string totp
         +string accessToken
-        +string refreshToken?
-        +string idToken?
-        +string authType?
-        +string planType?
-        +string sessionCookie?
-        +string sessionCookieAt?
-        +string sessionUA?
-        +string sessionMeta?
-        +string updatedAt
+        +string sessionCookie
+        +number accessTokenExpiresAt
+        +Object quota 最近一次额度快照
+        +string deadAt 账号死亡时间
+        +string deadReason 死因
+        +string limitedUntil 限流冷却截止
+        +string migratedAt 迁移时间戳
     }
-    class SessionWorkerInput {
-        +string action
-        +string session_cookie
-        +string proxy
-        +string user_agent?
+    class AuthRowMetadata {
+        +string email 明文邮箱（内部标识/幂等键）
+        +string emailMasked 脱敏邮箱（展示）
+        +string poolSlot s + sha256(email)[0:10]
     }
-    class SessionWorkerOutput {
-        +bool ok
-        +string access_token
-        +number expires_in?
-        +string rotated_cookie
-        +bool cookie_rotated
-        +string error?
-        +string error_kind?
+    AuthRow *-- AuthRowMetadata
+
+    %% ---- stats 文件（本地遗留统计，去留见 §3.4） ----
+    class PoolStatsEntry {
+        +number imageQuota
+        +string restoreAt
+        +string limitedUntil
+        +string quotaCheckedAt
+        +string quotaRefreshedAt
+        +string quotaError
+        +string planType
+        +string deadAt
     }
-    class AuthWorkerOutput {
-        +bool ok
-        +string access_token
-        +string refresh_token
-        +string session_cookie?
-        +string session_capture?
+
+    %% ---- 服务类 ----
+    class AuthRegistry {
+        -Map~string slot → authSnapshot~ accounts
+        -string orderFile
+        +refreshFromUsageHook(slot, auth)
+        +enumerate() Array~AccountHandle~
+        +resolveOrder() Array~slot~
+        +writeBack(client, slot, patch)
     }
-    class SessionRenewalJS {
-        +refreshSessionToken(account, opts) Promise
-        +parseSetCookies(headers) object
-        +mergeCookieString(oldStr, setCookies) string
-        +recordRenewalPath(email, path, ok) void
+    class AccountHandle {
+        +string slot
+        +string email
+        +string accessToken
+        +string password
+        +string totp
+        +string sessionCookie
+        +boolean dead
+        +boolean coolingDown
+        +number quota
     }
-    PoolRecord --> SessionWorkerInput : 输入派生
-    SessionWorkerOutput --> PoolRecord : 原子回写
-    SessionRenewalJS ..> SessionWorkerInput : spawn worker
+    class VaultMigrator {
+        +detect() boolean
+        +run(ctx) MigrationReport
+        -importOne(row)
+        -archiveVault()
+    }
+    class MigrationReport {
+        +number imported
+        +number updated
+        +number skipped
+        +number failed
+        +Array errors
+    }
+    class PoolFetch {
+        +fetch(input, init, {scopeSlot, registry})
+        -resolveCandidates(scopeSlot) Array~AccountHandle~
+        -tryAccount(handle, req)
+    }
+    class QuotaSweeper {
+        +tick()
+        -probeAccount(handle)
+    }
+    class RenewalService {
+        +renewAccount(handle)
+        +writeBack(slot, patch)
+    }
+
+    AuthRegistry --> AccountHandle : 派生
+    PoolFetch --> AuthRegistry : 枚举/排序
+    PoolFetch --> RenewalService : 401 续期
+    RenewalService --> AuthRegistry : writeBack
+    QuotaSweeper --> AuthRegistry : 枚举
+    VaultMigrator ..> AuthRow : 逐条创建

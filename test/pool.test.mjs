@@ -8,7 +8,16 @@ import {
   verifyAccessToken, poolFetch, prepareCodexBody, CODEX_BASE,
   renewAccount, discoverPoolModels, refreshPoolAccount,
 } from "../lib/codex-pool.mjs";
-import { accountSlotTag, buildSlotAuthBody } from "../lib/pool-connection.mjs";
+import { accountSlotTag } from "../lib/pool-connection.mjs";
+
+/** Build the magpie auth row shape loader() expects post-refactor. */
+function authRowFor(email, accessToken = "") {
+  return {
+    type: "oauth",
+    access: accessToken || jwt(3600, email),
+    metadata: { email, poolSlot: accountSlotTag(email) },
+  };
+}
 import { runBatch } from "../lib/importer.mjs";
 import { GPTFreePoolPlugin } from "../index.mjs";
 
@@ -178,7 +187,11 @@ test("pool request uses local vault token and fails over when one account rate l
   assert.equal(await response.text(), "data: done\n\n");
 });
 
-test("multi-account pool rotates across accounts on successive requests", async () => {
+test("without a scoped slot the pool is stable on the first candidate — rotation was deleted", async () => {
+  // Rotation strategies (round-robin/quota-first) were removed: magpie's
+  // native router picks the account per request; the fetch closure only
+  // fails over when that one is unusable. Repeated calls without a scoped
+  // slot must therefore hit the SAME first candidate every time.
   const accounts = [
     { email: "r1@example.com", password: "p", totp: seed, accessToken: jwt(3600, "r1@example.com") },
     { email: "r2@example.com", password: "p", totp: seed, accessToken: jwt(3600, "r2@example.com") },
@@ -197,7 +210,8 @@ test("multi-account pool rotates across accounts on successive requests", async 
       });
     assert.equal(res.status, 200);
   }
-  assert.equal(new Set(seen).size, 3);
+  assert.equal(new Set(seen).size, 1, "no rotation: the head candidate serves every request");
+  assert.equal(seen[0], "Bearer " + accounts[0].accessToken);
 });
 
 test("discoverPoolModels renews expired multi-account pool and skips failed accounts", async () => {
@@ -281,9 +295,10 @@ test("preferredSlot tries the selected Magpie account first in poolFetch and dis
 
   // 4. GPTFreePoolPlugin wires auth.metadata.poolSlot cleanly into loader & models without throwing
   const plug = await GPTFreePoolPlugin();
-  const authBodyB = buildSlotAuthBody(accountB.email);
+  const authBodyB = authRowFor(accountB.email, accountB.accessToken);
   const loaderOpts = await plug.auth.loader(async () => authBodyB);
   assert.equal(typeof loaderOpts.fetch, "function");
+  // models() with an invalid auth object degrades to an empty catalog.
   assert.deepEqual(await plug.provider.models({}, {}), {});
 });
 

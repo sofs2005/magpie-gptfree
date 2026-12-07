@@ -202,7 +202,7 @@ test("quota sweep retries accounts whose last probe failed", async () => {
   await recordQuotaCheck({ email, error: "查询生图额度超时" }, { statsStore: store });
   let probed = 0;
   const summary = await runQuotaSweep({
-    poolRead: async () => [{ email }],
+    poolRead: async () => [{ email, accessToken: jwt(3600, email) }],
     staleAfterMinutes: 120,
     probe: async () => {
       probed++;
@@ -222,7 +222,7 @@ test("quota sweep skips accounts with a recent confirmed reading", async () => {
   await recordQuotaCheck({ email, quota: 9, restoreAt: null }, { statsStore: store });
   let probed = 0;
   const summary = await runQuotaSweep({
-    poolRead: async () => [{ email }],
+    poolRead: async () => [{ email, accessToken: jwt(3600, email) }],
     staleAfterMinutes: 120,
     probe: async () => {
       probed++;

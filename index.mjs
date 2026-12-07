@@ -1,19 +1,32 @@
 /**
- * GPT号池 — Magpie multi-account access-token pool provider plugin.
+ * GPT号池 — Magpie multi-account pool provider plugin（原生化架构）.
  *
- * The sidebar GUI is gone: batch TXT import rides magpie's native
- * `auth.import` hook (account page file picker / paste), rotation is
- * controlled by magpie's per-provider boolean switches (`auth.options`),
- * and the quota sweep runs on a process-internal timer started here at
- * plugin load. The browser PKCE sign-in stays the one plugin-side OAuth
- * method.
+ * 凭证的单一事实来源是 magpie 的账号行（plugin-auth.json，oauth 型）：
+ * auth.import 返回的行把 password/totp/sessionCookie 作为自定义字段随
+ * 行落盘，「移除」即真删。账号选择由 magpie 原生路由统一调度；插件的
+ * fetch 闭包只做可用性过滤 + 固定顺序 failover（poolSlot 邮箱哈希序，
+ * 稳定但不跟随用户拖拽）。
+ *
+ * token 续期发生在 usage hook（magpie 每 30s 轮询一次，总在账号 scope
+ * 内运行，client.auth.set 写回正确账号）；quota sweep 在 scope 外运行，
+ * 只探测额度并把过期账号标记 needsRenewal，等 usage 轮询续期。
+ *
+ * 存量 vault（pool.enc.json）保留为只读凭证兜底，账号全部有对应 auth
+ * row 后自动归档为 .migrated。
  */
-import { CODEX_BASE, discoverPoolModels, poolFetch, probeAccountImageQuota } from "./lib/codex-pool.mjs";
-import { accountSlotTag, createPoolConnector, POOL_MARKER, POOL_PROVIDER } from "./lib/pool-connection.mjs";
+import { CODEX_BASE, discoverPoolModels, poolFetch, probeAccountImageQuota, readPoolAccounts, renewAccount } from "./lib/codex-pool.mjs";
+import { POOL_MARKER, POOL_PROVIDER, accountSlotTag } from "./lib/pool-connection.mjs";
 import { importAccountTexts } from "./lib/auth-import.mjs";
 import { isImporting } from "./lib/importer.mjs";
 import { startQuotaSweep } from "./lib/quota-sweep.mjs";
-import { readPoolStats } from "./lib/pool-stats.mjs";
+import {
+  clearRenewalFailures,
+  markNeedsRenewal,
+  readPoolStats,
+  recordRenewalFailure,
+  renewalBackoffState,
+} from "./lib/pool-stats.mjs";
+import { isTerminalAuthError } from "./lib/dsh-http-auth.mjs";
 import {
   quotaSweepEnabled,
   readSettings,
@@ -21,27 +34,41 @@ import {
   setMagpieOptionsApi,
 } from "./lib/pool-settings.mjs";
 import { listPool } from "./lib/pool-vault.mjs";
+import {
+  archiveVaultIfMigrated,
+  decodeRowEmail,
+  makeAccountPersist,
+  rowToAccount,
+} from "./lib/pool-accounts.mjs";
+import { accessTokenState } from "./lib/credentials.mjs";
 import { webOAuthMethod } from "./lib/provider-native-signin.mjs";
 
 let sharedClient = null;
-let sharedConnector = null;
-let sharedActiveKey = null;
+let sharedGetAuth = null;
+let migrationChecked = false;
 let sweepController = null;
 
-function ensurePoolConnector(ctx) {
-  if (typeof ctx?.magpie?.account === "function") {
-    sharedActiveKey = () => String(ctx.magpie.account(POOL_PROVIDER) || "");
+/**
+ * authCopy() 无参返回全部行（host.js:1024,3207）——loader/usage 都在
+ * 账号 scope 内运行，捕获到的 getAuth 无参调用是跨账号枚举的唯一途径。
+ */
+async function readAllAuthRows() {
+  if (typeof sharedGetAuth !== "function") return null;
+  try {
+    const rows = await sharedGetAuth();
+    return rows && typeof rows === "object" ? rows : null;
+  } catch {
+    return null;
   }
-  if (typeof ctx?.client?.auth?.set === "function" &&
-      typeof ctx?.client?.auth?.remove === "function") {
-    if (!sharedConnector || sharedClient !== ctx.client) {
-      sharedClient = ctx.client;
-      sharedConnector = createPoolConnector(ctx.client, {
-        getActiveKey: () => (sharedActiveKey ? sharedActiveKey() : ""),
-      });
-    }
+}
+
+/** getAuth() 在 scope 内返回的是本账号单行；无参语义由 host 决定。 */
+async function scopedRow(getAuth) {
+  try {
+    return await getAuth();
+  } catch {
+    return null;
   }
-  return sharedConnector;
 }
 
 function slotFromAuth(auth) {
@@ -50,11 +77,40 @@ function slotFromAuth(auth) {
 }
 
 /**
+ * 迁移检测（首次 loader 时执行一次，此刻已有可用的 getAuth）：
+ * vault 里每个账号都已有同 email 的 auth row → 归档 vault。
+ * 永不抛错 —— 归档失败只是下次再试。
+ */
+async function checkVaultMigration() {
+  if (migrationChecked) return;
+  migrationChecked = true;
+  try {
+    const authRows = await readAllAuthRows();
+    await archiveVaultIfMigrated({
+      authRows,
+      log: (line) => {
+        void sharedClient?.app?.log?.({
+          body: { service: "gptfree", level: "info", message: line },
+        }).catch(() => {});
+      },
+    });
+  } catch {
+    // Migration housekeeping must never break a request path.
+  }
+}
+
+/**
  * Start the in-process quota sweep once per host. Hard-coded cadence per
  * the migration design (stale after 120min, probe every 30min, pause while
  * an import is in flight); the magpie `quota-sweep` switch is the master
  * toggle. The first pass is delayed 90s so plugin-host startup does not
  * collide with it.
+ *
+ * The sweep enumerates magpie auth rows (authCopy no-arg) plus the vault
+ * fallback — it runs outside every account scope, so it CANNOT write
+ * renewed tokens back; accounts with expired tokens are probed only when
+ * their token still lives, and expired ones are flagged needsRenewal for
+ * the usage hook to renew in-scope.
  */
 function startPoolSweep(ctx) {
   if (sweepController) return sweepController;
@@ -67,9 +123,6 @@ function startPoolSweep(ctx) {
       // Logging must never break the sweep.
     }
   };
-  // startQuotaSweep reads a settings object per tick; the sweep shape it
-  // expects now comes from hard-coded defaults plus the magpie switch, the
-  // legacy file only still supplying the network proxy it resolves itself.
   const readSweepSettings = async () => {
     let network = { proxy: "" };
     try {
@@ -90,37 +143,42 @@ function startPoolSweep(ctx) {
   };
   sweepController = startQuotaSweep({
     readSettings: readSweepSettings,
-    poolRead: () => listPool(),
+    poolRead: () => readPoolAccounts({ readAuthRows: readAllAuthRows, readVault: listPool }),
     isBusy: () => isImporting(),
     initialDelayMs: 90_000,
     log: logLine,
+    // Out-of-scope token expiry handling: never renew here (the writeback
+    // would hit the wrong account). Flag and let the usage hook renew.
+    onAccount: async (row, outcome) => {
+      try {
+        if (row?.source === "auth-row" &&
+            accessTokenState(row?.accessToken).state !== "unexpired_unverified") {
+          await markNeedsRenewal(row.email, true, {});
+        } else if (outcome?.ok === true && row?.email) {
+          await markNeedsRenewal(row.email, false, {});
+        }
+      } catch {
+        // Bookkeeping must never break the sweep.
+      }
+    },
   });
   return sweepController;
 }
 
 /**
  * Multi-account access-token pool provider.
- * Every admitted vault account is synchronized to its own Magpie Providers
- * account row, allowing individual selection, preferred routing, and failover.
+ * Every imported account is its own magpie account row; magpie's native
+ * routing picks one, the fetch closure fails over along the account list
+ * when that one is unusable.
  */
 export const GPTFreePoolPlugin = async (ctx = {}) => {
-  // Capture magpie's options API once: the pool fetch path reads rotation
-  // switches through it at runtime, with no restart needed when they flip.
   if (ctx?.magpie && typeof ctx.magpie === "object") {
     setMagpieOptionsApi(ctx.magpie);
   }
-  const connector = ensurePoolConnector(ctx);
-  startPoolSweep(ctx);
-  // Restore Magpie's per-account local-pool slots automatically after
-  // restarting. A corrupt vault must not make the provider unloadable.
-  try {
-    await connector?.sync();
-  } catch {
-    await ctx?.client?.app?.log?.({
-      body: { service: "gptfree", level: "warn",
-        message: "Could not restore local account-pool state; inspect pool storage" },
-    }).catch(() => {});
+  if (ctx?.client && typeof ctx.client === "object") {
+    sharedClient = ctx.client;
   }
+  startPoolSweep(ctx);
   return {
     config: async (cfg) => {
       cfg.provider ??= {};
@@ -134,46 +192,10 @@ export const GPTFreePoolPlugin = async (ctx = {}) => {
     auth: {
       provider: POOL_PROVIDER,
       maxConcurrency: 2,
-      // Native per-provider switches, read through input.magpie.option at
-      // runtime. Both rotation switches off is upstream's original
-      // preferred-slot behaviour; quota-first wins when both are on.
+      // 轮换开关已全部删除（round-robin / quota-first / skip-rate-limited /
+      // respect-preferred-slot）：账号选择是 magpie 原生路由的职责，quota
+      // 数据经 usage hook 的 windows[].balance 喂给它。只保留额度巡检开关。
       options: [
-        {
-          key: "round-robin",
-          label: "轮询轮换（round-robin）",
-          labels: { zh: "轮询轮换", "zh-TW": "輪詢輪換" },
-          description: "每次请求切换到下一个账号；与「优先低用量账号」同开时后者优先",
-          descriptions: { zh: "每次请求切换到下一个账号；与「优先低用量账号」同开时后者优先", "zh-TW": "每次請求切換到下一個帳號；與「優先低用量帳號」同開時後者優先" },
-          default: false,
-          placement: "top",
-        },
-        {
-          key: "quota-first",
-          label: "优先低用量账号（quota-first）",
-          labels: { zh: "优先低用量账号", "zh-TW": "優先低用量帳號" },
-          description: "优先使用剩余生图额度多的账号；与轮询同开时以此为准",
-          descriptions: { zh: "优先使用剩余生图额度多的账号；与轮询同开时以此为准", "zh-TW": "優先使用剩餘生圖額度多的帳號；與輪詢同開時以此為準" },
-          default: false,
-          placement: "top",
-        },
-        {
-          key: "skip-rate-limited",
-          label: "跳过限流账号",
-          labels: { zh: "跳过限流账号", "zh-TW": "跳過限流帳號" },
-          description: "请求路由时跳过仍在限流冷却期内的账号",
-          descriptions: { zh: "请求路由时跳过仍在限流冷却期内的账号", "zh-TW": "請求路由時跳過仍在限流冷卻期內的帳號" },
-          default: true,
-          placement: "top",
-        },
-        {
-          key: "respect-preferred-slot",
-          label: "优先当前选中账号",
-          labels: { zh: "优先当前选中账号", "zh-TW": "優先當前選中帳號" },
-          description: "在 Providers 中手动选中的账号优先于轮换顺序",
-          descriptions: { zh: "在 Providers 中手动选中的账号优先于轮换顺序", "zh-TW": "在 Providers 中手動選中的帳號優先於輪換順序" },
-          default: true,
-          placement: "top",
-        },
         {
           key: "quota-sweep",
           label: "定时额度巡检",
@@ -184,68 +206,84 @@ export const GPTFreePoolPlugin = async (ctx = {}) => {
           placement: "top",
         },
       ],
-      // magpie's native account-file import: the account page offers the
-      // file picker and paste box itself; the hook parses, logs in and
-      // admits each account, one result row per line.
       importFrom: "TXT 文件，每行一个账号：邮箱----密码----TOTP密钥（---- 为四个连字符）",
       importFroms: {
         zh: "TXT 文件，每行一个账号：邮箱----密码----TOTP密钥（---- 为四个连字符）",
         "zh-TW": "TXT 檔案，每行一個帳號：郵箱----密碼----TOTP金鑰（---- 為四個連字號）",
       },
       async import(texts, { signal } = {}) {
-        return importAccountTexts(texts, {
-          signal,
-          syncPool: () => sharedConnector?.sync(),
-        });
+        return importAccountTexts(texts, { signal });
       },
-      // Multi-account management stays enabled so every pooled account gets its
-      // own toggleable row in Magpie Providers. Browser OAuth sign-in is the
-      // one method magpie cannot provide natively.
       methods: [
-        webOAuthMethod({
-          syncPool: () => sharedConnector?.sync(),
-          claimSlotKey: (slot, key) => sharedConnector?.claimKey(slot, key),
-          activeKey: () => (sharedActiveKey ? sharedActiveKey() : ""),
-        }),
+        webOAuthMethod(),
       ],
       async loader(getAuth) {
-        const auth = await getAuth();
-        if (auth?.type !== "api") return {};
-        const preferredSlot = slotFromAuth(auth);
+        // 捕获 getAuth：authCopy() 无参枚举全部行是 failover / sweep /
+        // 迁移检测的唯一跨账号途径（host.js:1024）。每个账号第一次被
+        // loader 时刷新一次即可。
+        if (typeof getAuth === "function") sharedGetAuth = getAuth;
+        void checkVaultMigration();
+        const auth = await scopedRow(getAuth);
+        if (!auth || (auth.type !== "oauth" && auth.type !== "api")) return {};
+        const scopedSlot = slotFromAuth(auth);
         return {
           baseURL: CODEX_BASE,
+          // oauth 型行的 key 字段为空：loader 必须显式给一个非空 apiKey
+          // （host.js:3209 的自动 apiKey 只对 type:api 生效）。
           apiKey: POOL_MARKER,
-          fetch: (input, init) => poolFetch(input, init, { preferredSlot }),
+          fetch: (input, init) => poolFetch(input, init, {
+            readAuthRows: readAllAuthRows,
+            readVault: listPool,
+            preferredSlot: scopedSlot,
+          }),
         };
       },
       // magpie's own hook (host.js `auth.usage`): what the account's image
       // allowance has left, shown beside the account the way a built-in
-      // provider's balance is. The upstream reports only what remains, never a
-      // total, so it goes as `balance` — a number with no share to invent.
+      // provider's balance is — and, critically, what magpie's native
+      // quota-aware routing reads when it picks among accounts of one
+      // provider. The upstream reports only what remains, never a total,
+      // so it goes as `balance`.
       //
-      // The pool keeps the number itself: every generation takes one off
-      // (recordImageCall), and a refusal that says the allowance is gone pins
-      // it at 0 until the reset. So magpie asking again — it asks at its own
-      // pace, a card at most every 30 seconds — is answered from the pool's
-      // stats, and upstream is read only twice: once when nothing is known
-      // yet, and once after a reset has gone by. Never while a known reading
-      // still holds, and never more often than that.
+      // 续期在这里发生：usage 总在账号 scope 内运行，续期写回
+      // client.auth.set 命中的就是正确账号。写回必须全字段 spread
+      // （host.js 不合并）——makeAccountPersist/buildRowWriteback 是唯一
+      // 构造入口。token 过期或 stats.needsRenewal 置位时先续期再探测。
       async usage(getAuth, _provider, options = {}) {
-        const auth = await getAuth();
+        if (typeof getAuth === "function") sharedGetAuth = getAuth;
+        const auth = await scopedRow(getAuth);
         const slot = slotFromAuth(auth);
         if (!slot) return { windows: [], error: "账号没有号池槽位" };
         // Test seam: index.mjs has no DI surface of its own, so tests may
-        // override the vault read / probe through options without changing
-        // production behaviour.
-        const readAccounts = typeof options?.listPool === "function" ? options.listPool : listPool;
+        // override the reads / probe / renewal through options without
+        // changing production behaviour.
         const probeFn = typeof options?.probeQuota === "function" ? options.probeQuota : probeAccountImageQuota;
         const proxyFn = typeof options?.resolveProxy === "function" ? options.resolveProxy : resolvePoolProxy;
+        const renewFn = typeof options?.renewAccount === "function" ? options.renewAccount : renewAccount;
         const statsOpts = options?.statsStore ? { statsStore: options.statsStore }
           : typeof options?.statsFile === "string" ? { statsFile: options.statsFile }
           : {};
-        const accounts = await readAccounts().catch(() => []);
-        const account = accounts.find((item) => accountSlotTag(item.email) === slot);
-        if (!account?.accessToken) return { windows: [], error: "这个账号不在号池里" };
+
+        // 账号对象：auth row 优先；vault 兜底（迁移期 —— 用户还没重新导入）。
+        // options.listPool 是测试注入点；生产走真实 vault 读取。
+        const vaultReader = typeof options?.listPool === "function" ? options.listPool : listPool;
+        let account = rowToAccount(auth, "");
+        if (!account?.accessToken) {
+          const vaultRows = await vaultReader().catch(() => []);
+          // 邮箱识别：优先 access token 的 email claim；行上没有可用 token
+          // 时（迁移期 row 还没写入凭证、或 token 已过期被清空）退回按
+          // metadata.poolSlot 匹配 vault —— 槽位本来就是邮箱的哈希。
+          const email = decodeRowEmail(auth);
+          const hit = Array.isArray(vaultRows)
+            ? vaultRows.find((r) => {
+                const norm = String(r?.email || "").trim().toLowerCase();
+                if (email && norm === email) return true;
+                return slot && norm.includes("@") && accountSlotTag(norm) === slot;
+              })
+            : null;
+          if (!hit?.accessToken) return { windows: [], error: "这个账号不在号池里" };
+          account = { ...hit, source: "vault", authRowKey: "" };
+        }
 
         const stats = await readPoolStats(statsOpts).catch(() => null);
         const cached = stats?.accounts?.[slot];
@@ -258,29 +296,16 @@ export const GPTFreePoolPlugin = async (ctx = {}) => {
         let plan = cached?.planType || "";
         const resetMs = Date.parse(cached?.limitedUntil || resetsAt || "");
         const checkedMs = cached?.quotaCheckedAt ? Date.parse(cached.quotaCheckedAt) : 0;
-        // Whether the reset has been re-CONFIRMED since it passed keys off
-        // `quotaRefreshedAt` (successful reads only), never `quotaCheckedAt`:
-        // a failed attempt used to advance the check timestamp and freeze the
-        // account on its stale number forever. Legacy rows written before the
-        // field existed have no `quotaRefreshedAt` — treating them as
-        // "never confirmed" is exactly what unfreezes them: the first usage
-        // poll after the reset probes upstream again.
         const refreshedMs = cached?.quotaRefreshedAt ? Date.parse(cached.quotaRefreshedAt) : 0;
 
         const unknown = quota === null;
         const resetPassed = resetMs > 0 && Date.now() >= resetMs && !(refreshedMs >= resetMs);
-        // Failure backoff: if the most recent ATTEMPT failed (there is a
-        // quotaError and no successful confirmation after it) less than five
-        // minutes ago, do not hammer upstream on magpie's 30-second poll
-        // cadence — answer from cache plus the recorded error until the
-        // backoff window expires, then allow one retry.
         const PROBE_FAILURE_BACKOFF_MS = 5 * 60 * 1000;
         const lastAttemptFailed = Boolean(cached?.quotaError) && refreshedMs < checkedMs;
         const backoffActive = lastAttemptFailed && checkedMs > 0
           && Date.now() - checkedMs < PROBE_FAILURE_BACKOFF_MS;
         // Terminally dead accounts are never probed upstream — the account
-        // no longer exists, so the 30-second poll cadence would be pure
-        // risk-control exposure. magpie marks the row lapsed: it shows
+        // no longer exists. magpie marks the row lapsed: it shows
         //「需要重新登录」with its own re-sign-in / remove buttons, which is
         // exactly the action a dead account needs.
         const deadAt = typeof cached?.deadAt === "string" ? cached.deadAt : null;
@@ -297,17 +322,87 @@ export const GPTFreePoolPlugin = async (ctx = {}) => {
         if (backoffActive && (unknown || resetPassed)) {
           refreshError = "本次刷新失败：" + String(cached.quotaError || "额度查询失败").slice(0, 120);
         }
+
+        // —— token 续期（usage hook 是唯一正确的写回场所）——
+        //
+        // 风控退避：usage 每 30 秒轮询一次，密码错/网络故障的账号若无退避
+        // 会无限撞 auth.openai.com。失败计数与退避状态存在 pool-stats
+        // （跨进程共享）：第 1 次失败 5 分钟、第 2 次 30 分钟、之后 2 小时
+        // 封顶；连续 5 次失败彻底停手，只有用户重新导入才复位。终态错误
+        // （账号被停用）由 renewAccount 内部的 markAccountDead 原路径处理，
+        // 不计入这里的失败计数 —— 死账号提前在上面已被拦下。
+        const tokenExpired = accessTokenState(account.accessToken).state !== "unexpired_unverified";
+        const flagged = cached?.needsRenewal === true;
+        const backoff = renewalBackoffState(account.email, stats);
+        if ((tokenExpired || flagged) && account.source === "auth-row") {
+          if (backoff.blocked) {
+            if (backoff.reason === "stopped") {
+              refreshError = "重登持续失败，请检查账号或重新导入";
+            }
+            // backoff 期内静默跳过：30 秒一轮的 usage 轮询不该每次都刷屏，
+            // 冷却结束后下一次轮询自然重试。
+          } else {
+            const persist = makeAccountPersist({
+              client: sharedClient,
+              provider: POOL_PROVIDER,
+              oldRow: auth,
+            });
+            try {
+              const renewed = await renewFn(account, {
+                save: persist,
+                proxy: await proxyFn().catch(() => ""),
+                ...statsOpts,
+              });
+              if (renewed?.accessToken) account = { ...renewed, source: "auth-row" };
+              await markNeedsRenewal(account.email, false, statsOpts).catch(() => {});
+              await clearRenewalFailures(account.email, statsOpts).catch(() => {});
+            } catch (err) {
+              if (!isTerminalAuthError(err)) {
+                await recordRenewalFailure(account.email, statsOpts).catch(() => {});
+              }
+              try {
+                await sharedClient?.app?.log?.({
+                  body: {
+                    service: "gptfree", level: "warn",
+                    message: `token renewal failed for slot ${slot}: ${String(err?.message || err).slice(0, 160)}`,
+                  },
+                });
+              } catch {}
+              refreshError = "Token 续期失败：" + String(err?.message || err).slice(0, 120);
+            }
+          }
+        } else if ((tokenExpired || flagged) && account.source === "vault") {
+          // 迁移期 vault 账号：vault 写回是 scope-free 的，直接续期。
+          if (backoff.blocked) {
+            if (backoff.reason === "stopped") {
+              refreshError = "重登持续失败，请检查账号或重新导入";
+            }
+          } else {
+            try {
+              const renewed = await renewFn(account, {
+                proxy: await proxyFn().catch(() => ""),
+                ...statsOpts,
+              });
+              if (renewed?.accessToken) account = renewed;
+              await markNeedsRenewal(account.email, false, statsOpts).catch(() => {});
+              await clearRenewalFailures(account.email, statsOpts).catch(() => {});
+            } catch (err) {
+              if (!isTerminalAuthError(err)) {
+                await recordRenewalFailure(account.email, statsOpts).catch(() => {});
+              }
+              refreshError = "Token 续期失败：" + String(err?.message || err).slice(0, 120);
+            }
+          }
+        }
+
         if ((unknown || resetPassed) && !backoffActive) {
-          // The probe needs the same network path the rest of the pool uses:
-          // bare chatgpt.com is unreachable for users who must go through a
-          // proxy, and an expired access token must be re-authorized before
-          // asking, or the answer is a permanent 401. probeAccountImageQuota
-          // is exactly that full path (proxy resolution, renewAccount, stats
-          // recording), so reuse it rather than duplicating a parallel one.
+          // 续期已在上面独立完成 —— probe 内不再做第二次 renewAccount
+          // （reauthenticate: null），避免双密码登录的风险控制暴露。
           const proxy = await proxyFn().catch(() => "");
           const probe = await probeFn(account, {
             proxy,
             signal: options?.signal,
+            reauthenticate: null,
             ...statsOpts,
           }).catch((error) => ({ ok: false, error: String(error?.message || error) }));
           if (probe?.ok) {
@@ -315,9 +410,6 @@ export const GPTFreePoolPlugin = async (ctx = {}) => {
             resetsAt = probe.restoreAt || resetsAt;
             plan = probe.planType || plan;
           } else {
-            // Never swallow a failed refresh behind stale numbers: keep the
-            // cached windows (they may still be the best information) but
-            // tell the caller the refresh itself did not happen.
             refreshError = "本次刷新失败：" + String(probe?.error || "额度查询失败").slice(0, 120);
             try {
               await sharedClient?.app?.log?.({
@@ -334,8 +426,6 @@ export const GPTFreePoolPlugin = async (ctx = {}) => {
         return {
           plan,
           user: account.email,
-          // A null quota (unlimited or never confirmed) renders no balance
-          // window: inventing a number for it is how "剩余 25 张" froze.
           windows: typeof quota === "number" ? [{
             name: "生图额度",
             balance: quota,
@@ -351,8 +441,12 @@ export const GPTFreePoolPlugin = async (ctx = {}) => {
     provider: {
       id: POOL_PROVIDER,
       async models(_provider, { auth } = {}) {
-        if (auth?.type !== "api") return {};
-        return discoverPoolModels({ preferredSlot: slotFromAuth(auth) });
+        if (!auth || (auth.type !== "oauth" && auth.type !== "api")) return {};
+        return discoverPoolModels({
+          readAuthRows: readAllAuthRows,
+          readVault: listPool,
+          preferredSlot: slotFromAuth(auth),
+        });
       },
     },
   };
@@ -362,4 +456,9 @@ export const GPTFreePoolPlugin = async (ctx = {}) => {
 export function stopPoolSweepForTests() {
   try { sweepController?.stop(); } catch {}
   sweepController = null;
+}
+
+/** Test seam: reset the one-shot migration check. */
+export function resetMigrationCheckForTests() {
+  migrationChecked = false;
 }

@@ -99,8 +99,6 @@ test("createWebOAuthFlow completes via loopback callback without leaking secrets
 });
 
 test("webOAuthMethod returns provider OAuth URL and completes via pasted callback", async () => {
-  const claimed = [];
-  let synced = 0;
   const fakeAccess = makeFakeJwt({
     exp: Math.floor(Date.now() / 1000) + 3600,
     email: "bob@example.com",
@@ -110,7 +108,6 @@ test("webOAuthMethod returns provider OAuth URL and completes via pasted callbac
     startFlow: (opts) => createWebOAuthFlow({
       ...opts,
       callbackPort: 0,
-      save: async () => {},
       fetcher: async () => new Response(JSON.stringify({
         access_token: fakeAccess,
         refresh_token: "rt_bob",
@@ -118,9 +115,6 @@ test("webOAuthMethod returns provider OAuth URL and completes via pasted callbac
       }), { status: 200 }),
     }),
     probeQuota: async () => ({ ok: true, imageQuota: 15, planType: "free", rateLimited: false }),
-    claimSlotKey: (slot, key) => claimed.push({ slot, key }),
-    syncPool: async () => { synced++; },
-    activeKey: () => `${POOL_PROVIDER}#entry2`,
   });
 
   const started = await method.authorize();
@@ -129,11 +123,12 @@ test("webOAuthMethod returns provider OAuth URL and completes via pasted callbac
   const state = new URL(started.url).searchParams.get("state");
   const result = await started.callback(`http://localhost:1455/auth/callback?code=code_paste_bob&state=${state}`);
   assert.equal(result.type, "success");
-  assert.equal(result.key, POOL_MARKER);
+  // 原生化 oauth 型行：凭证随行落盘，refresh 是真实 Codex refresh_token。
+  assert.equal(result.refresh, "rt_bob");
+  assert.equal(result.access, fakeAccess);
+  assert.ok(result.expires > Date.now());
   assert.equal(result.metadata.poolSlot, accountSlotTag("bob@example.com"));
   assert.ok(!result.metadata.email.includes("bob@example.com"));
-  assert.deepEqual(claimed, [{ slot: accountSlotTag("bob@example.com"), key: `${POOL_PROVIDER}#entry2` }]);
-  assert.equal(synced, 1);
 });
 
 test("openExternalUrl only allows official https://auth.openai.com URLs", () => {

@@ -5,69 +5,64 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   createDefaultSettings,
-  legacyRotationFlags,
-  normalizeSettings,
   readSettings,
-  resolveRotationSettings,
   quotaSweepEnabled,
   setMagpieOptionsApi,
-  invalidateRotationCache,
 } from "../lib/pool-settings.mjs";
 import { runQuotaSweep, startQuotaSweep } from "../lib/quota-sweep.mjs";
 import { createInMemoryStatsStore, recordQuotaCheck } from "../lib/pool-stats.mjs";
 import { accountSlotTag } from "../lib/pool-connection.mjs";
-import { rotateAccountsForTest } from "../lib/codex-pool.mjs";
+import {
+  filterUsableAccounts,
+  orderFailoverCandidates,
+  rotateAccountsForTest,
+} from "../lib/codex-pool.mjs";
 
 async function tempDir(tag) {
   return mkdtemp(join(tmpdir(), `gptfree-${tag}-`));
 }
 
+const seed = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+function jwt(delta, email = "a@example.com") {
+  return [
+    Buffer.from('{"alg":"RS256","typ":"JWT"}').toString("base64url"),
+    Buffer.from(JSON.stringify({
+      exp: Math.floor(Date.now() / 1000) + delta, email,
+      "https://api.openai.com/auth": { chatgpt_account_id: "acct123" },
+    })).toString("base64url"),
+    "signature",
+  ].join(".");
+}
+
 // --- settings (legacy read-only layer + magpie options) -------------------
 
-test("settings defaults are valid booleans without a strategy enum", () => {
+test("settings defaults carry the sweep config and no rotation fields", () => {
   const defaults = createDefaultSettings();
-  assert.equal(defaults.rotation.roundRobin, false);
-  assert.equal(defaults.rotation.quotaFirst, false);
-  assert.equal(defaults.rotation.skipRateLimited, true);
-  assert.equal(defaults.rotation.respectPreferredSlot, true);
   assert.equal(defaults.sweep.enabled, true);
   assert.ok(defaults.sweep.intervalMinutes > 0);
-  // Round-tripping the defaults must not change them.
-  assert.deepEqual(normalizeSettings(defaults), defaults);
-  assert.deepEqual(normalizeSettings(undefined), defaults);
-  assert.deepEqual(normalizeSettings("garbage"), defaults);
+  assert.equal(defaults.network.proxy, "");
+  assert.equal("rotation" in defaults, false,
+    "rotation switches were deleted — native routing replaced them");
 });
 
-test("legacy strategy enums map onto the boolean rotation flags", () => {
-  assert.deepEqual(legacyRotationFlags({ strategy: "roundRobin" }), {
-    roundRobin: true, quotaFirst: false, skipRateLimited: true, respectPreferredSlot: true,
-  });
-  assert.deepEqual(legacyRotationFlags({ strategy: "quotaFirst" }), {
-    roundRobin: false, quotaFirst: true, skipRateLimited: true, respectPreferredSlot: true,
-  });
-  assert.deepEqual(legacyRotationFlags({ strategy: "preferred" }), {
-    roundRobin: false, quotaFirst: false, skipRateLimited: true, respectPreferredSlot: true,
-  });
-  // prioritySlots is deliberately dropped by the migration.
-  assert.ok(!("prioritySlots" in legacyRotationFlags({ strategy: "quotaFirst", prioritySlots: ["s0123456789"] })));
-});
-
-test("settings clamp out-of-range sweep numbers and ignore unknown strategies", () => {
-  const bad = normalizeSettings({
-    rotation: { strategy: "random-evil", skipRateLimited: "yes" },
-    sweep: { intervalMinutes: -5, staleAfterMinutes: 999999 },
-  });
-  assert.equal(bad.rotation.roundRobin, false);
-  assert.equal(bad.rotation.quotaFirst, false);
-  assert.equal(bad.rotation.skipRateLimited, true);
-  assert.equal(bad.sweep.intervalMinutes, 0);
-  assert.equal(bad.sweep.staleAfterMinutes, 24 * 60);
-});
-
-test("new-style boolean rotation values in a legacy file are honoured", () => {
-  const normalized = normalizeSettings({ rotation: { roundRobin: true } });
-  assert.equal(normalized.rotation.roundRobin, true);
-  assert.equal(normalized.rotation.quotaFirst, false);
+test("a legacy settings file yields only sweep/network values", async () => {
+  const dir = await tempDir("settings-legacy");
+  const file = join(dir, "pool-settings.json");
+  try {
+    // A very old file may still carry rotation/sweep tuning: rotation is
+    // ignored entirely, sweep.enabled survives, network.proxy survives.
+    await writeFile(file, JSON.stringify({
+      rotation: { roundRobin: true, quotaFirst: true, skipRateLimited: false },
+      sweep: { enabled: false, intervalMinutes: 7, staleAfterMinutes: 3 },
+      network: { proxy: "http://127.0.0.1:7890" },
+    }), "utf8");
+    const settings = await readSettings({ file });
+    assert.equal(settings.sweep.enabled, false);
+    assert.equal(settings.network.proxy, "http://127.0.0.1:7890");
+    assert.equal("rotation" in settings, false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("a corrupt settings file falls back to defaults instead of throwing", async () => {
@@ -76,44 +71,24 @@ test("a corrupt settings file falls back to defaults instead of throwing", async
   try {
     await writeFile(file, "{ not json", "utf8");
     const settings = await readSettings({ file });
-    assert.equal(settings.rotation.roundRobin, false);
-    assert.equal(settings.rotation.quotaFirst, false);
+    assert.deepEqual(settings, createDefaultSettings());
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test("magpie options override legacy rotation values, quota-first wins a tie", async () => {
-  invalidateRotationCache();
-  setMagpieOptionsApi({
-    option(provider, key) {
-      if (key === "round-robin") return true;
-      if (key === "quota-first") return true;
-      return undefined;
-    },
-  });
+test("proxies with embedded credentials are rejected from the legacy file", async () => {
+  const dir = await tempDir("settings-proxy");
+  const file = join(dir, "pool-settings.json");
   try {
-    const rotation = await resolveRotationSettings("gptfree-pool", {
-      readLegacy: async () => createDefaultSettings(),
-    });
-    assert.equal(rotation.quotaFirst, true);
-    assert.equal(rotation.roundRobin, false, "mutual exclusion: quota-first wins");
-    assert.equal(rotation.strategy, "quotaFirst");
+    await writeFile(file, JSON.stringify({
+      network: { proxy: "http://user:pass@127.0.0.1:7890" },
+    }), "utf8");
+    const settings = await readSettings({ file });
+    assert.equal(settings.network.proxy, "");
   } finally {
-    setMagpieOptionsApi(null);
-    invalidateRotationCache();
+    await rm(dir, { recursive: true, force: true });
   }
-});
-
-test("without magpie hosting, legacy file values drive the rotation resolution", async () => {
-  invalidateRotationCache();
-  setMagpieOptionsApi(null);
-  const rotation = await resolveRotationSettings("gptfree-pool", {
-    readLegacy: async () => normalizeSettings({ rotation: { strategy: "roundRobin" } }),
-  });
-  assert.equal(rotation.roundRobin, true);
-  assert.equal(rotation.strategy, "roundRobin");
-  invalidateRotationCache();
 });
 
 test("quota-sweep master switch defaults on and honours the magpie option", () => {
@@ -131,9 +106,9 @@ test("quota-sweep master switch defaults on and honours the magpie option", () =
 test("quota sweep skips recently checked accounts and reports per-account results", async () => {
   const nowMs = Date.now();
   const rows = [
-    { email: "fresh@example.com", quotaRefreshedAt: new Date(nowMs - 60_000).toISOString() },
-    { email: "stale@example.com", quotaRefreshedAt: new Date(nowMs - 5 * 3600_000).toISOString() },
-    { email: "never@example.com", quotaRefreshedAt: null },
+    { email: "fresh@example.com", accessToken: jwt(3600, "fresh@example.com"), quotaRefreshedAt: new Date(nowMs - 60_000).toISOString() },
+    { email: "stale@example.com", accessToken: jwt(3600, "stale@example.com"), quotaRefreshedAt: new Date(nowMs - 5 * 3600_000).toISOString() },
+    { email: "never@example.com", accessToken: jwt(3600, "never@example.com"), quotaRefreshedAt: null },
   ];
   const probed = [];
   const summary = await runQuotaSweep({
@@ -154,7 +129,11 @@ test("quota sweep skips recently checked accounts and reports per-account result
 });
 
 test("quota sweep counts rate-limited accounts and survives one failing probe", async () => {
-  const rows = [{ email: "a@example.com" }, { email: "b@example.com" }, { email: "c@example.com" }];
+  const rows = [
+    { email: "a@example.com", accessToken: jwt(3600, "a@example.com") },
+    { email: "b@example.com", accessToken: jwt(3600, "b@example.com") },
+    { email: "c@example.com", accessToken: jwt(3600, "c@example.com") },
+  ];
   const summary = await runQuotaSweep({
     poolRead: async () => rows,
     probe: async (row) => {
@@ -188,7 +167,9 @@ test("a sweep also respects a mid-run abort signal", async () => {
   const seen = [];
   const summary = await runQuotaSweep({
     poolRead: async () => [
-      { email: "a@example.com" }, { email: "b@example.com" }, { email: "c@example.com" },
+      { email: "a@example.com", accessToken: jwt(3600, "a@example.com") },
+      { email: "b@example.com", accessToken: jwt(3600, "b@example.com") },
+      { email: "c@example.com", accessToken: jwt(3600, "c@example.com") },
     ],
     signal: controller.signal,
     probe: async (row) => {
@@ -229,31 +210,39 @@ test("the sweep timer runs, records an event, and stops cleanly", async () => {
   }
 });
 
-// --- rotation ordering ---------------------------------------------------
+// --- failover ordering (rotation strategies deleted) ---------------------
 
-test("quotaFirst puts accounts with more remaining quota first", () => {
+test("the magpie-scoped account always heads the failover order", () => {
   const accounts = [
-    { email: "low@example.com" },
-    { email: "high@example.com" },
-    { email: "unknown@example.com" },
+    { email: "first@example.com" },
+    { email: "second@example.com" },
+    { email: "third@example.com" },
   ];
-  const stats = {
-    accounts: {
-      [accountSlotTag("low@example.com")]: { imageQuota: 1, limitedUntil: null },
-      [accountSlotTag("high@example.com")]: { imageQuota: 25, limitedUntil: null },
-    },
-  };
-  const ordered = rotateAccountsForTest(accounts, stats, {
-    strategy: "quotaFirst",
-    skipRateLimited: true,
-    preferredSlot: "",
-    respectPreferredSlot: true,
-  });
-  assert.equal(ordered[0].email, "high@example.com");
-  assert.equal(ordered[ordered.length - 1].email, "unknown@example.com");
+  const scoped = accountSlotTag("second@example.com");
+  const ordered = orderFailoverCandidates(accounts, { scopedSlot: scoped });
+  assert.equal(ordered[0].email, "second@example.com");
+  // The rest keep magpie account-list order — no rotation ever happens.
+  assert.deepEqual(ordered.map((a) => a.email).slice(1), [
+    "first@example.com", "third@example.com",
+  ]);
+  // Repeated calls are stable: the scoped account stays first, always.
+  for (let i = 0; i < 3; i++) {
+    assert.equal(orderFailoverCandidates(accounts, { scopedSlot: scoped })[0].email,
+      "second@example.com");
+  }
 });
 
-test("a rate-limited account is pushed to the back under every strategy", () => {
+test("expired auth-row accounts are dropped from failover entirely", () => {
+  const live = { email: "live@example.com", accessToken: jwt(3600, "live@example.com"), source: "auth-row" };
+  const stale = { email: "stale@example.com", accessToken: jwt(-3600, "stale@example.com"), source: "auth-row" };
+  const vaultStale = { email: "vault@example.com", accessToken: jwt(-3600, "vault@example.com"), source: "vault" };
+  const ordered = orderFailoverCandidates([stale, live, vaultStale], {});
+  // auth-row expired → skipped (usage hook renews them in scope);
+  // vault expired → kept (in-place renewal is scope-free).
+  assert.deepEqual(ordered.map((a) => a.email), ["live@example.com", "vault@example.com"]);
+});
+
+test("dead and rate-limited accounts are filtered out of failover", () => {
   const future = new Date(Date.now() + 3600_000).toISOString();
   const stats = {
     accounts: {
@@ -261,47 +250,30 @@ test("a rate-limited account is pushed to the back under every strategy", () => 
       [accountSlotTag("alive@example.com")]: { imageQuota: 5, limitedUntil: null },
     },
   };
-  for (const strategy of ["preferred", "roundRobin", "quotaFirst"]) {
-    const ordered = rotateAccountsForTest(
-      [{ email: "dead@example.com" }, { email: "alive@example.com" }],
-      stats,
-      { strategy, skipRateLimited: true, preferredSlot: "", respectPreferredSlot: true },
-    );
-    assert.equal(ordered[ordered.length - 1].email, "dead@example.com", strategy);
-  }
-});
-
-test("skipRateLimited=false keeps the parked account in place", () => {
-  const future = new Date(Date.now() + 3600_000).toISOString();
-  const stats = {
-    accounts: { [accountSlotTag("b@example.com")]: { imageQuota: 0, limitedUntil: future } },
-  };
-  const ordered = rotateAccountsForTest(
-    [{ email: "a@example.com" }, { email: "b@example.com" }],
+  const filtered = filterUsableAccounts(
+    [{ email: "dead@example.com" }, { email: "alive@example.com" }],
     stats,
-    { strategy: "preferred", skipRateLimited: false, preferredSlot: "", respectPreferredSlot: true },
   );
-  assert.equal(ordered.length, 2);
+  assert.deepEqual(filtered.map((a) => a.email), ["alive@example.com"]);
 });
 
-test("roundRobin rotates starting accounts even when a preferredSlot is pinned", () => {
+test("rotateAccountsForTest combines scoped-first ordering with availability filtering", () => {
+  const stats = {
+    accounts: {
+      [accountSlotTag("parked@example.com")]: {
+        imageQuota: 0, limitedUntil: new Date(Date.now() + 3600_000).toISOString(),
+      },
+    },
+  };
   const accounts = [
-    { email: "one@example.com" },
-    { email: "two@example.com" },
-    { email: "three@example.com" },
+    { email: "parked@example.com" },
+    { email: "scoped@example.com" },
+    { email: "plain@example.com" },
   ];
-  const preferredSlot = accountSlotTag("one@example.com");
-  const firsts = new Set();
-  for (let i = 0; i < 3; i++) {
-    const ordered = rotateAccountsForTest(accounts, null, {
-      strategy: "roundRobin",
-      skipRateLimited: true,
-      preferredSlot,
-      respectPreferredSlot: true,
-    });
-    firsts.add(ordered[0].email);
-  }
-  assert.equal(firsts.size, 3, "roundRobin must rotate past the pinned preferred slot");
+  const ordered = rotateAccountsForTest(accounts, stats, {
+    scopedSlot: accountSlotTag("scoped@example.com"),
+  });
+  assert.deepEqual(ordered.map((a) => a.email), ["scoped@example.com", "plain@example.com"]);
 });
 
 test("quota sweep reads quotaRefreshedAt from pool stats and allows staleAfterMinutes=0 to force check", async () => {
@@ -310,7 +282,10 @@ test("quota sweep reads quotaRefreshedAt from pool stats and allows staleAfterMi
     { email: "fresh@example.com", quota: 8, rateLimited: false },
     { statsStore },
   );
-  const rows = [{ email: "fresh@example.com" }, { email: "unchecked@example.com" }];
+  const rows = [
+    { email: "fresh@example.com", accessToken: jwt(3600, "fresh@example.com") },
+    { email: "unchecked@example.com", accessToken: jwt(3600, "unchecked@example.com") },
+  ];
 
   const skippedRun = [];
   const summary1 = await runQuotaSweep({
@@ -345,16 +320,17 @@ test("quota sweep reads quotaRefreshedAt from pool stats and allows staleAfterMi
 
 test("startQuotaSweep runNow tracks running state, clears previous timer, and honours stop()", async () => {
   let cleared = 0;
-  let releaseProbe;
   const controller = startQuotaSweep({
     readSettings: async () => ({
       rotation: {},
       sweep: { enabled: true, intervalMinutes: 30, staleAfterMinutes: 60, pauseDuringImport: true },
     }),
-    poolRead: async () => [{ email: "a@example.com" }, { email: "b@example.com" }],
+    poolRead: async () => [
+      { email: "a@example.com", accessToken: jwt(3600, "a@example.com") },
+      { email: "b@example.com", accessToken: jwt(3600, "b@example.com") },
+    ],
     probe: async (_row, { signal }) => {
       await new Promise((resolve) => {
-        releaseProbe = resolve;
         signal?.addEventListener("abort", resolve, { once: true });
       });
       return { ok: true, imageQuota: 4, rateLimited: false };

@@ -427,6 +427,10 @@ test("a revived account returns to rotation order after re-import", async () => 
     if (!isAccountDead(email, stats)) break;
     await new Promise((r) => setTimeout(r, 5));
   }
+  // markAccountDead artificially zeroes the quota; clearAccountDead does not
+  // resurrect it — the fresh positive reading arrives with the quota probe
+  // that follows every successful import.
+  await recordQuotaCheck({ email, quota: 8, rateLimited: false }, { statsStore: store });
   stats = await readPoolStats({ statsStore: store });
   rotated = rotateAccountsForTest(accounts, stats, { strategy: "roundRobin" });
   assert.equal(rotated.length, 2, "revived account returns to rotation");

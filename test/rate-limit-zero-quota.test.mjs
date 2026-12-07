@@ -73,13 +73,13 @@ test("rotation parks a preferred zero-quota account even after cooldown expiry",
     },
   };
   const ordered = rotateAccountsForTest(accounts, stats, {
-    strategy: "preferred",
     skipRateLimited: true,
     preferredSlot: tag,
-    respectPreferredSlot: true,
   });
+  // 原生 failover 语义：scoped 账号永远优先，但 quota===0 的停放账号被
+  // 可用性过滤整体剔除（quota 感知排序是 magpie 原生路由的职责）。
   assert.equal(ordered[0].email, "healthy@example.com", "sticky pin must lose to parking");
-  assert.equal(ordered[ordered.length - 1].email, email);
+  assert.equal(ordered.length, 1, "zero-quota accounts are filtered out entirely");
 });
 
 test("concurrent on-disk stats writers never lose each other's updates", async () => {

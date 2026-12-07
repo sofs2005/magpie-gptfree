@@ -23,7 +23,16 @@ import {
   createInMemoryStatsStore, isAccountRateLimited, readPoolStats, recordImageCall, recordQuotaCheck,
   sanitizeStatsMessage, summarizePoolStats,
 } from "../lib/pool-stats.mjs";
-import { accountSlotTag, buildSlotAuthBody } from "../lib/pool-connection.mjs";
+import { accountSlotTag } from "../lib/pool-connection.mjs";
+
+/** Build the magpie auth row shape loader() expects post-refactor. */
+function authRowFor(email) {
+  return {
+    type: "oauth",
+    access: jwt(3600, email),
+    metadata: { email, poolSlot: accountSlotTag(email) },
+  };
+}
 import { GPTFreePoolPlugin } from "../index.mjs";
 
 const seed = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
@@ -492,7 +501,7 @@ test("pool events log records the attempt without leaking emails or tokens", asy
 });
 
 test("GPTFreePoolPlugin loader wires poolSlot into poolFetch for /images/edits", async () => {  const plug = await GPTFreePoolPlugin();
-  const auth = buildSlotAuthBody("slot@example.com");
+  const auth = authRowFor("slot@example.com");
   const loaderOpts = await plug.auth.loader(async () => auth);
   assert.equal(loaderOpts.baseURL, CODEX_BASE);
   // Calling loader fetch with an invalid URL still goes through poolFetch validation

@@ -7,7 +7,8 @@ import {
   createInMemoryStatsStore, isAccountRateLimited, readPoolStats, recordQuotaCheck,
 } from "../lib/pool-stats.mjs";
 import { accountSlotTag } from "../lib/pool-connection.mjs";
-import { mergeSettings, normalizeSettings, resolvePoolProxy } from "../lib/pool-settings.mjs";
+import { resolvePoolProxy } from "../lib/pool-settings.mjs";
+import { validateProxyUrl } from "../lib/credentials.mjs";
 
 const seed = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
 function jwt(delta, email = "a@example.com") {
@@ -184,14 +185,15 @@ test("probeAccountImageQuota passes the proxy to both reauth and the worker", as
   assert.equal(seen.workerProxy, "http://127.0.0.1:7890");
 });
 
-test("settings network.proxy round-trips through merge and normalize", () => {
-  const clean = mergeSettings(normalizeSettings({}), {
-    network: { proxy: "http://127.0.0.1:7890" },
-  });
-  assert.equal(clean.network.proxy, "http://127.0.0.1:7890");
-  // Invalid proxies (userinfo) are stripped by normalization.
-  const dirty = normalizeSettings({ network: { proxy: "http://user:pass@127.0.0.1:7890" } });
-  assert.equal(dirty.network.proxy, "");
+test("proxy URLs are validated: valid hosts pass, embedded credentials are rejected", () => {
+  const clean = validateProxyUrl("http://127.0.0.1:7890");
+  assert.equal(clean.error, undefined);
+  assert.equal(clean.proxy, "http://127.0.0.1:7890");
+  // Proxies carrying userinfo must never be honoured — credentials in a URL
+  // are a leak channel and a sign of a pasted URI rather than a configured one.
+  const dirty = validateProxyUrl("http://user:pass@127.0.0.1:7890");
+  assert.ok(dirty.error);
+  assert.equal(validateProxyUrl("not-a-url").error !== undefined, true);
 });
 
 test("resolvePoolProxy prefers explicit, then stored settings, then env", async () => {

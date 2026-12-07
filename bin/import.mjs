@@ -15,9 +15,11 @@ const showHelp = () => {
   npx magpie-gptfree --file accounts.txt --i-own-these-accounts --mode pool
   node bin/import.mjs --file accounts.txt --i-own-these-accounts
 
-账号管理（凭证真源在 vault，magpie 界面的「移除」只删除显示行）：
+账号管理（CLI 是无头服务器的高级/备用路径：写入 vault。凭证的单一事实
+来源是 magpie 账号行 —— 在 magpie 账号页重新导入一次即完成迁移，
+vault 中全部账号都有对应账号行后自动归档退役）：
   node bin/import.mjs list                      列出 vault 里的账号（邮箱打码）
-  node bin/import.mjs remove <email> [more...]  彻底删除账号凭证与统计数据
+  node bin/import.mjs remove <email> [more...]  删除 vault 凭证与统计数据
 
 可选：
   --proxy http://127.0.0.1:7890        指定可信的 HTTP(S) 代理

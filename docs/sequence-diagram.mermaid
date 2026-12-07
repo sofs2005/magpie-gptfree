@@ -1,49 +1,80 @@
 sequenceDiagram
-    participant IMP as importer.mjs
-    participant DSH as dsh-http-auth.mjs
-    participant AW as auth_worker.py
-    participant AUTH as auth.openai.com
-    participant CGPT as chatgpt.com
-    participant VAULT as pool-vault.mjs
+    autonumber
+    actor User
+    participant Magpie as magpie 宿主
+    participant Plugin as 插件 (index.mjs)
+    participant Reg as AuthRegistry
+    participant Vault as pool-vault（旧）
+    participant OpenAI as chatgpt.com
 
-    IMP->>DSH: loginHTTPAccount(account)
-    DSH->>AW: spawn stdin {action:authenticate,...}
-    AW->>AUTH: GET authorize (platform client, max_age=0)
-    AW->>AUTH: POST password/verify (+MFA)
-    AUTH-->>AW: continue_url + auth_code (SSO cookie 已种)
-    AW->>AUTH: POST oauth/token
-    AUTH-->>AW: platform access_token
-    Note over AW: SSO 接力（新增）
-    AW->>AUTH: GET authorize (web client_id, 无 max_age)
-    AUTH-->>AW: 302 → chatgpt.com callback (免密)
-    AW->>CGPT: 跟随重定向链
-    CGPT-->>AW: Set-Cookie session-token
-    AW-->>DSH: stdout {ok, access_token, session_cookie}
-    DSH-->>IMP: tokens + session_cookie
-    IMP->>VAULT: upsertPool(含 sessionCookie)
+    %% ========== 场景一：vault 迁移（首次启动） ==========
+    rect rgb(240,248,255)
+    note over Magpie,Vault: 场景一：首次启动 vault→auth rows 幂等迁移
+    Magpie->>Plugin: 插件加载（无账号 scope）
+    Plugin->>Plugin: VaultMigrator.detect() 检查 vault.enc.json 存在且未归档
+    loop 每个 vault 账号（按序）
+        Plugin->>Plugin: 组装 auth row（accessToken/password/totp/sessionCookie/metadata.email）
+        Plugin->>Plugin: 在 plugin-auth.json.lock 下读改回写 plugin-auth.json<br/>（host 同款锁协议，逐条 flush；已存在同 email 行→覆盖更新，幂等）
+        Plugin-->>Magpie: （宿主下次 readAuthState 重新解析文件即生效）
+    end
+    Plugin->>Vault: 重命名 pool.enc.json → pool.enc.json.migrated，密钥一并归档
+    Plugin->>Magpie: client.app.log 输出迁移报告（imported/updated/skipped/failed）
+    end
 
-    participant POOL as codex-pool.mjs
-    participant SR as session-renewal.mjs
-    participant SW as session_worker.py
+    %% ========== 场景二：TXT 批量导入（auth.import） ==========
+    rect rgb(240,255,240)
+    note over User,OpenAI: 场景二：原生 auth.import 批量导入
+    User->>Magpie: 账号页选择 TXT / 粘贴
+    Magpie->>Plugin: auth.import(texts)（inScope freshKey）
+    loop 每行 邮箱----密码----totp
+        Plugin->>OpenAI: 登录验证 + 获取 accessToken
+        Plugin-->>Magpie: 返回 {type:"success", key:MARKER, password, totp, accessToken,<br/>sessionCookie, metadata:{email,poolSlot}, accountId:脱敏名, refresh:email}
+    end
+    Magpie->>Magpie: save() 每行一个账号行；settle() 以 whoOf/metadata.email 幂等去重<br/>重复导入同 email → 覆盖原行而非新建
+    end
 
-    POOL->>POOL: renewAccount: accessToken 过期
-    alt refreshToken 存在
-        POOL->>POOL: refreshCodexToken（现状）
-    else sessionCookie 存在且未熔断
-        POOL->>SR: refreshSessionToken(account)
-        SR->>SW: spawn {action:refresh_session}
-        SW->>CGPT: GET /api/auth/session (cookie+指纹+代理)
-        alt 200 + accessToken
-            CGPT-->>SW: accessToken + Set-Cookie 轮换
-            SW-->>SR: {ok, access_token, rotated_cookie}
-            SR->>VAULT: upsertPool 原子写入
-        else 401/403 失效
-            SR-->>POOL: unauthorized（failCount+1）
-            POOL->>DSH: 回退密码重登录
-        else CF/网络错误
-            SR-->>POOL: cf_challenge（退避）
-            POOL->>DSH: 回退密码路径
+    %% ========== 场景三：图像请求（magpie 路由选中 → 插件 failover） ==========
+    rect rgb(255,248,240)
+    note over User,OpenAI: 场景三：图像生成请求
+    User->>Magpie: POST /images/generations
+    Magpie->>Magpie: 原生路由按 额度优先/轮流 策略选中账号行 K
+    Magpie->>Plugin: fetchAs（inScope K）：调用 loader 返回的 fetch
+    Plugin->>Plugin: scopeSlot = getAuth() 的 metadata.poolSlot
+    Plugin->>Reg: enumerate()（冷启动：只读解析 plugin-auth.json；热启动：usage 轮询快照）
+    alt scope 账号可用（未死、非冷却、quota≠0）
+        Plugin->>OpenAI: 用 scope 账号凭证发请求
+    else scope 账号不可用 → failover
+        Plugin->>Reg: resolveOrder()：magpie 账号行顺序，scope 之后依次
+        loop 下一个可用账号
+            Plugin->>OpenAI: 尝试该账号
         end
-    else 仅密码
-        POOL->>DSH: 密码重登录（现状）
+    end
+    OpenAI-->>Plugin: 结果 / 429 / 401
+    alt 429 限流
+        Plugin->>Reg: writeBack(slot, {limitedUntil, quota:0})
+        Reg->>Magpie: client.auth.set 写回该账号行（inScope 外→见 §4.5 写回通道）
+    else 401 token 过期
+        Plugin->>Plugin: RenewalService.renewAccount(handle)（密码+TOTP 重登）
+        Plugin->>Reg: writeBack(slot, {accessToken, sessionCookie})
+    end
+    Plugin-->>Magpie: Response（含 x-magpie-sign-in 语义头）
+    end
+
+    %% ========== 场景四：usage 轮询 / quota-sweep ==========
+    rect rgb(248,240,255)
+    note over Magpie,OpenAI: 场景四：额度喂数（usage hook + quota-sweep）
+    Magpie->>Plugin: auth.usage(getAuth)（inScope 各账号，≤30s/次/账号）
+    Plugin->>Reg: refreshFromUsageHook(slot, auth) 快照登记（failover 数据源）
+    Plugin-->>Magpie: {windows:[{name:"生图额度", balance, unit:"张", resetsAt}], signIn?}
+    Magpie->>Magpie: 原生路由以 balance 做额度优先排序（#3950）
+    note over Plugin: quota-sweep 定时器（后台，magpie 原生不具备）<br/>主动探测各账号余额并写回 auth row
+    end
+
+    %% ========== 场景五：移除账号 ==========
+    rect rgb(255,240,240)
+    note over User,Magpie: 场景五：用户在 magpie 界面移除账号
+    User->>Magpie: 点击“移除”
+    Magpie->>Magpie: removeAuth(key) 删除账号行（凭证随 auth row 一并消失）
+    note over Plugin: 无 vault 副本 → sync 机制已退役 → 账号不会复活。真删达成。
+    Plugin->>Plugin: usage hook 若再被该 key 调用则因行不存在不会被调；<br/>续期写回时 changeAuth 检查 had 已删除 → 写入抑制（host.js:1359-1362）
     end
