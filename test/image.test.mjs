@@ -442,9 +442,17 @@ test("a rate-limited account is parked until its reset instead of leading the qu
   const seconds = (Date.parse(withRetry.accounts[tag].limitedUntil) - Date.now()) / 1000;
   assert.ok(Math.abs(seconds - 82800) < 10, `expected ~82800s, got ${seconds}`);
 
-  // Once the reset passes, the slot is usable again.
+  // Even after the reset time passes, the slot stays parked: cooldown expiry
+  // alone must never un-park a 0-quota account. Only a fresh positive quota
+  // reading (sweep or probe) brings it back into rotation.
   const later = Date.now() + 24 * 3600 * 1000;
-  assert.equal(isAccountRateLimited("a@example.com", withRetry, { nowMs: later }), false);
+  assert.equal(isAccountRateLimited("a@example.com", withRetry, { nowMs: later }), true);
+  await recordQuotaCheck(
+    { email: "a@example.com", quota: 3, hasImageLimit: true },
+    { statsStore: store },
+  );
+  const refreshed = await readPoolStats({ statsStore: store });
+  assert.equal(isAccountRateLimited("a@example.com", refreshed), false);
 });
 
 test("pool events log records the attempt without leaking emails or tokens", async () => {
@@ -588,13 +596,14 @@ test("pool-stats persists atomically without raw emails, JWTs or URLs and tracks
     assert.equal(summary.accounts[1].quotaStatus, "error");
     assert(!JSON.stringify(summary).includes("secret-owner@example.com"));
 
-    // Rate-limit expiry behavior
+    // Zero quota is always rate-limited, whether the cooldown is past or
+    // future — expiry only matters for the GUI's countdown display.
     const pastIso = new Date(Date.now() - 60_000).toISOString();
     const futureIso = new Date(Date.now() + 60_000).toISOString();
     const store = createInMemoryStatsStore();
     await recordQuotaCheck({ email, quota: 0, restoreAt: pastIso }, { statsStore: store });
     const s1 = await readPoolStats({ statsStore: store });
-    assert.equal(isAccountRateLimited(email, s1), false);
+    assert.equal(isAccountRateLimited(email, s1), true);
     await recordQuotaCheck({ email, quota: 0, restoreAt: futureIso }, { statsStore: store });
     const s2 = await readPoolStats({ statsStore: store });
     assert.equal(isAccountRateLimited(email, s2), true);
