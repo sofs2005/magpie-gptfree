@@ -387,6 +387,130 @@ def sniff_image_mime(data: bytes, fallback: str = "image/png") -> str:
     return fallback
 
 
+# ---------------------------------------------------------------------------
+# Actual output_format re-encoding (optional, Pillow-backed)
+# ---------------------------------------------------------------------------
+#
+# `output_format` used to be only a prompt hint: whatever the upstream drew
+# came back untouched. Callers that asked for jpeg but received a png got a
+# png. This block re-encodes the downloaded bytes to the requested format.
+#
+# Pillow is an OPTIONAL dependency. It is imported lazily here (never at module
+# top level) so that a host without Pillow still starts the worker — the
+# conversion simply degrades to "return the original bytes" with a one-time
+# warning. See python/requirements.txt and python-bootstrap.mjs for install.
+
+_PIL_WARNED = False
+
+# output_format -> Pillow format name. Empty/auto/gif are handled by skipping
+# the conversion entirely (upstream already produces those honestly).
+_FORMAT_TO_PIL = {
+    "jpeg": "JPEG",
+    "png": "PNG",
+    "webp": "WEBP",
+}
+
+
+def _load_pillow_image():
+    """Lazy-import PIL.Image. Returns the module or None when unavailable."""
+    global _PIL_WARNED
+    try:
+        from PIL import Image as _Image  # noqa: WPS433 (deliberate lazy import)
+        return _Image
+    except Exception:  # ImportError or a broken/incomplete install
+        if not _PIL_WARNED:
+            _PIL_WARNED = True
+            print(
+                "[image_worker] warning: Pillow is not installed; output_format "
+                "re-encoding is disabled and the upstream bytes are returned as-is. "
+                "Install it with: pip install Pillow",
+                file=sys.stderr,
+            )
+        return None
+
+
+def convert_image_format(
+    data: bytes,
+    output_format: str | None,
+    *,
+    jpeg_quality: int = 85,
+    webp_quality: int = 85,
+) -> bytes:
+    """Re-encode ``data`` to ``output_format`` when it differs from the actual.
+
+    Rules:
+      - output_format empty / auto / gif  -> return unchanged (no conversion)
+      - actual mime already matches target -> return unchanged
+      - else                              -> Pillow decode + encode
+      - conversion failure / Pillow absent -> return original bytes (never raise)
+
+    jpeg: RGBA is flattened onto a white background before RGB encoding.
+    png / webp: alpha channel preserved; webp uses quality=``webp_quality``.
+    Unknown formats: returned unchanged.
+    """
+    fmt = str(output_format or "").strip().lower()
+    if fmt == "jpg":
+        fmt = "jpeg"
+    # Empty, auto and gif are never converted here.
+    if fmt in ("", "auto", "gif"):
+        return data
+    pil_format = _FORMAT_TO_PIL.get(fmt)
+    if pil_format is None:
+        return data  # unknown target: do not touch
+
+    actual_mime = sniff_image_mime(data)
+    target_mime = "image/jpeg" if fmt == "jpeg" else f"image/{fmt}"
+    if actual_mime == target_mime:
+        return data  # already the requested format
+
+    image_mod = _load_pillow_image()
+    if image_mod is None:
+        return data
+
+    try:
+        import io as _io
+
+        with image_mod.open(_io.BytesIO(data)) as img:
+            # Animated sources (gif/webp frames) are not a target here; flatten
+            # to a single still frame for jpeg/png re-encoding.
+            if getattr(img, "is_animated", False):
+                img.seek(0)
+            save_kwargs: Dict[str, Any] = {}
+            if fmt == "jpeg":
+                # JPEG has no alpha: composite RGBA/LA onto white first.
+                if img.mode in ("RGBA", "LA") or (
+                    img.mode == "P" and "transparency" in getattr(img, "info", {})
+                ):
+                    rgba = img.convert("RGBA")
+                    background = image_mod.new("RGB", rgba.size, (255, 255, 255))
+                    background.paste(rgba, mask=rgba.split()[-1])
+                    converted = background
+                else:
+                    converted = img.convert("RGB")
+                save_kwargs["quality"] = jpeg_quality
+            elif fmt == "png":
+                converted = img.convert("RGBA") if img.mode not in ("RGB", "RGBA", "L", "LA") else img
+            elif fmt == "webp":
+                converted = img.convert("RGBA") if img.mode not in ("RGB", "RGBA") else img
+                save_kwargs["quality"] = webp_quality
+            else:  # defensive; pil_format was non-None for the three above only
+                return data
+            buffer = _io.BytesIO()
+            converted.save(buffer, format=pil_format, **save_kwargs)
+            out = buffer.getvalue()
+            # Sanity check: the re-encoded bytes must sniff to the target.
+            if sniff_image_mime(out) == target_mime:
+                return out
+            return data
+    except Exception as exc:  # any decode/encode problem: keep original bytes
+        print(
+            f"[image_worker] warning: failed to convert image to {fmt} "
+            f"({exc!r}); returning original bytes",
+            file=sys.stderr,
+        )
+        return data
+
+
 def detect_image_info(data: bytes) -> tuple[str, str, int, int]:
     """Return (format, mime_type, width, height) using stdlib only."""
     if not isinstance(data, (bytes, bytearray)) or len(data) < 10:
@@ -2097,6 +2221,15 @@ class OpenAIWebImageClient:
                 )
             if output_format == "gif":
                 downloaded = prefer_animation_outputs(downloaded)
+            else:
+                # Re-encode to the caller's requested format when it differs
+                # from what the upstream actually produced. gif/auto/empty are
+                # left untouched (honest upstream output).
+                if output_format:
+                    downloaded = [
+                        convert_image_format(raw_bytes, output_format)
+                        for raw_bytes in downloaded
+                    ]
 
             data_items = [
                 {
