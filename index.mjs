@@ -1,5 +1,5 @@
 /**
- * GPT号池 — Magpie multi-account pool provider plugin（原生化架构）.
+ * GPT Image Free — Magpie multi-account pool provider plugin（原生化架构）.
  *
  * 凭证的单一事实来源是 magpie 的账号行（plugin-auth.json，oauth 型）：
  * auth.import 返回的行把 password/totp/sessionCookie 作为自定义字段随
@@ -28,6 +28,8 @@ import {
 } from "./lib/pool-stats.mjs";
 import { isTerminalAuthError } from "./lib/dsh-http-auth.mjs";
 import {
+  IMAGE_MAX_N_PRESETS,
+  imageMaxNOptionKey,
   quotaSweepEnabled,
   readSettings,
   resolvePoolProxy,
@@ -185,7 +187,7 @@ export const GPTFreePoolPlugin = async (ctx = {}) => {
     config: async (cfg) => {
       cfg.provider ??= {};
       cfg.provider[POOL_PROVIDER] ??= {
-        name: "GPT号池",
+        name: "GPT Image Free",
         npm: "@ai-sdk/openai",
         api: CODEX_BASE,
         models: {},
@@ -207,6 +209,21 @@ export const GPTFreePoolPlugin = async (ctx = {}) => {
           default: true,
           placement: "top",
         },
+        // 单次生图张数上限：magpie 的 provider option 只有布尔开关，没有
+        // 数字输入，所以上限以一组互斥预设开关的形式暴露 —— 勾选最高的
+        // 那一档生效，全部不勾时回落到 env / 配置文件 / 默认 4。
+        ...IMAGE_MAX_N_PRESETS.map((n) => ({
+          key: imageMaxNOptionKey(n),
+          label: `单次生图上限 ${n} 张`,
+          labels: { zh: `单次生图上限 ${n} 张`, "zh-TW": `單次生圖上限 ${n} 張` },
+          description: `允许一次请求生成最多 ${n} 张图；多档同时勾选时按最高档生效，都不勾默认为 4`,
+          descriptions: {
+            zh: `允许一次请求生成最多 ${n} 张图；多档同时勾选时按最高档生效，都不勾默认为 4`,
+            "zh-TW": `允許一次請求生成最多 ${n} 張圖；多檔同時勾選時按最高檔生效，都不勾預設為 4`,
+          },
+          default: n === 4,
+          placement: "top",
+        })),
       ],
       importFrom: "TXT 文件，每行一个账号：邮箱----密码----TOTP密钥（---- 为四个连字符）",
       importFroms: {

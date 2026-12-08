@@ -1,4 +1,4 @@
-# GPT号池（magpie-gptfree）
+# GPT Image Free（magpie-gptfree）
 
 > **3 分钟拥有一个自己的 GPT 号池：批量导入、原生路由调度、生图额度一目了然。**
 >
@@ -54,7 +54,7 @@ https://github.com/sofs2005/magpie-gptfree
 
 ### 第 2 步：导入账号
 
-打开 Magpie 的 **供应商（Providers）** 页面，找到 **GPT号池**，使用账号区的**文件导入**入口（magpie 原生提供，支持选择 TXT 文件或直接粘贴文本）：
+打开 Magpie 的 **供应商（Providers）** 页面，找到 **GPT Image Free**，使用账号区的**文件导入**入口（magpie 原生提供，支持选择 TXT 文件或直接粘贴文本）：
 
 1. 选择 TXT 文件或把账号文本直接粘贴进去；
 2. 确认后插件在后台逐行登录授权，**每个账号独立成行显示成功或失败原因**；

@@ -105,8 +105,17 @@ test("the pool plugin declares auth.options switches and the native import hook"
     assert.equal(typeof plugin.auth.import, "function");
     assert.ok(Array.isArray(plugin.auth.options));
     const keys = plugin.auth.options.map((o) => o.key);
-    // 轮换四开关已删除（账号选择是 magpie 原生路由的职责）—— 只剩额度巡检。
-    assert.deepEqual(keys.sort(), ["quota-sweep"]);
+    // 轮换四开关已删除（账号选择是 magpie 原生路由的职责）—— 额度巡检 +
+    // 单次生图上限的预设开关组（magpie option 只有布尔类型，数字上限用
+    // 互斥开关表达，最高勾选档生效）。
+    assert.deepEqual(keys.sort(), [
+      "image-max-n-12",
+      "image-max-n-16",
+      "image-max-n-4",
+      "image-max-n-6",
+      "image-max-n-8",
+      "quota-sweep",
+    ]);
     for (const option of plugin.auth.options) {
       assert.match(option.key, /^[a-z0-9_-]{1,40}$/);
       assert.equal(typeof option.label, "string");
