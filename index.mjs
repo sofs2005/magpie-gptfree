@@ -28,8 +28,6 @@ import {
 } from "./lib/pool-stats.mjs";
 import { isTerminalAuthError } from "./lib/dsh-http-auth.mjs";
 import {
-  IMAGE_MAX_N_PRESETS,
-  imageMaxNOptionKey,
   quotaSweepEnabled,
   readSettings,
   resolvePoolProxy,
@@ -209,21 +207,23 @@ export const GPTFreePoolPlugin = async (ctx = {}) => {
           default: true,
           placement: "top",
         },
-        // 单次生图张数上限：magpie 的 provider option 只有布尔开关，没有
-        // 数字输入，所以上限以一组互斥预设开关的形式暴露 —— 勾选最高的
-        // 那一档生效，全部不勾时回落到 env / 配置文件 / 默认 4。
-        ...IMAGE_MAX_N_PRESETS.map((n) => ({
-          key: imageMaxNOptionKey(n),
-          label: `单次生图上限 ${n} 张`,
-          labels: { zh: `单次生图上限 ${n} 张`, "zh-TW": `單次生圖上限 ${n} 張` },
-          description: `允许一次请求生成最多 ${n} 张图；多档同时勾选时按最高档生效，都不勾默认为 4`,
+        // 单次生图张数上限：magpie 的 provider option 在宿主层面只有布尔
+        // 开关（settings 存的是 map[string]bool），没有数字输入控件。
+        // 实践上只有「默认 4 张」和「批量多画」两种场景，精确档位没有意义,
+        // 因此只暴露一个放宽开关：开 → 16，关 → 4。需要精确值的少数用户
+        // 可以走环境变量 MAGPIE_GPTFREE_IMAGE_MAX_N（优先级最高）。
+        {
+          key: "image-max-n-16",
+          label: "放宽单次生图上限到 16 张",
+          labels: { zh: "放宽单次生图上限到 16 张", "zh-TW": "放寬單次生圖上限到 16 張" },
+          description: "开启后一次请求最多可生成 16 张图（默认 4 张）。注意：超出上游账号实际能力的部分会以失败告终",
           descriptions: {
-            zh: `允许一次请求生成最多 ${n} 张图；多档同时勾选时按最高档生效，都不勾默认为 4`,
-            "zh-TW": `允許一次請求生成最多 ${n} 張圖；多檔同時勾選時按最高檔生效，都不勾預設為 4`,
+            zh: "开启后一次请求最多可生成 16 张图（默认 4 张）。注意：超出上游账号实际能力的部分会以失败告终",
+            "zh-TW": "開啟後一次請求最多可生成 16 張圖（預設 4 張）。注意：超出上游帳號實際能力的部分會以失敗告終",
           },
-          default: n === 4,
+          default: false,
           placement: "top",
-        })),
+        },
       ],
       importFrom: "TXT 文件，每行一个账号：邮箱----密码----TOTP密钥（---- 为四个连字符）",
       importFroms: {
