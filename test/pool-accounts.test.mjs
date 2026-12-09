@@ -361,3 +361,34 @@ test("decodeRowEmail reads the nested profile email OpenAI actually uses", () =>
   // no top-level email claim at all — the real-world shape
   assert.equal(decodeRowEmail({ type: "oauth", access: jwt, metadata: {} }), "psychic-ritzy-ipod@duck.com");
 });
+
+import { changeAuthFile } from "../lib/auth-file-write.mjs";
+
+test("changeAuthFile merges under lock and rewrites the file atomically", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "authfile-"));
+  const p = join(dir, "plugin-auth.json");
+  await writeFile(p, JSON.stringify({
+    "gptfree-pool#x": { type: "oauth", access: "old", metadata: { poolSlot: "sabc123def" } },
+    "other-provider": { type: "api", key: "untouched" },
+  }));
+  const changed = await changeAuthFile(p, (all) => {
+    const key = Object.keys(all).find((k) => all[k]?.metadata?.poolSlot === "sabc123def");
+    if (!key) return false;
+    all[key] = { ...all[key], access: "new" };
+    return true;
+  });
+  assert.equal(changed, true);
+  const after = JSON.parse(await readFile(p, "utf8"));
+  assert.equal(after["gptfree-pool#x"].access, "new");
+  assert.equal(after["other-provider"].key, "untouched");
+  // no change → no write
+  const again = await changeAuthFile(p, () => false);
+  assert.equal(again, false);
+});
+
+test("changeAuthFile never creates a missing file", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "authfile-"));
+  const p = join(dir, "plugin-auth.json");
+  const changed = await changeAuthFile(p, (all) => { all.x = 1; return true; });
+  assert.equal(changed, false);
+});

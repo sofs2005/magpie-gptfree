@@ -41,6 +41,7 @@ import {
   rowToAccount,
 } from "./lib/pool-accounts.mjs";
 import { renewalDue } from "./lib/credentials.mjs";
+import { readAuthFileRows } from "./lib/auth-file-read.mjs";
 import { webOAuthMethod } from "./lib/provider-native-signin.mjs";
 
 let sharedClient = null;
@@ -53,6 +54,8 @@ let sweepController = null;
  * 账号 scope 内运行，捕获到的 getAuth 无参调用是跨账号枚举的唯一途径。
  */
 async function readAllAuthRows() {
+  const fromDisk = await readAuthFileRows();
+  if (fromDisk) return fromDisk;
   if (typeof sharedGetAuth !== "function") return null;
   try {
     const rows = await sharedGetAuth();
