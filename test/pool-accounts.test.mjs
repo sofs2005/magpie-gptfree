@@ -347,3 +347,17 @@ test("decodeRowEmail recovers the address from a full label and from row.email",
   };
   assert.equal(decodeRowEmail(both), "real@b.com");
 });
+
+test("decodeRowEmail reads the nested profile email OpenAI actually uses", () => {
+  const payload = {
+    exp: Math.floor(Date.now() / 1000) + 3600,
+    "https://api.openai.com/profile": { email: "psychic-ritzy-ipod@duck.com" },
+  };
+  const jwt = [
+    Buffer.from(JSON.stringify({ alg: "RS256" })).toString("base64url"),
+    Buffer.from(JSON.stringify(payload)).toString("base64url"),
+    "sig",
+  ].join(".");
+  // no top-level email claim at all — the real-world shape
+  assert.equal(decodeRowEmail({ type: "oauth", access: jwt, metadata: {} }), "psychic-ritzy-ipod@duck.com");
+});
