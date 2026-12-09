@@ -487,8 +487,19 @@ export const GPTFreePoolPlugin = async (ctx = {}) => {
       id: POOL_PROVIDER,
       async models(_provider, { auth } = {}) {
         if (!auth || (auth.type !== "oauth" && auth.type !== "api")) return {};
+        // The listing runs before any loader ever did (cold start, or an
+        // account no request has touched), so sharedGetAuth is routinely
+        // null and readAllAuthRows yields nothing. The models hook itself
+        // is handed the scoped row in `auth` — that one is always real,
+        // and one healthy account is all discovery needs. Merge both
+        // sources; the scoped row wins the key either way.
+        const scopedKey = `gptfree-pool#${auth.metadata?.poolSlot || "scoped"}`;
+        const readRows = async () => {
+          const all = await readAllAuthRows();
+          return { ...(all && typeof all === "object" ? all : {}), [scopedKey]: auth };
+        };
         return discoverPoolModels({
-          readAuthRows: readAllAuthRows,
+          readAuthRows: readRows,
           readVault: listPool,
           preferredSlot: slotFromAuth(auth),
         });

@@ -1,7 +1,7 @@
 # magpie-gptfree（GPT Image Free）
 
 [![license](https://img.shields.io/badge/license-MIT-16845c)](./package.json)
-[![version](https://img.shields.io/badge/version-0.15.4-a36207)](./package.json)
+[![version](https://img.shields.io/badge/version-0.15.5-a36207)](./package.json)
 
 [magpie](https://github.com/yetone/magpie) 插件：把一批 ChatGPT 账号批量导入成号池，提供聊天与 **GPT Image 2 / 2.6 系列生图**（含 GIF）。账号是 magpie 供应商页的原生账号行——移除即真删、路由用原生策略（额度优先/轮流/亲和性）、剩余生图额度直接显示在行旁边。
 
