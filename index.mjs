@@ -56,7 +56,20 @@ async function readAllAuthRows() {
   if (typeof sharedGetAuth !== "function") return null;
   try {
     const rows = await sharedGetAuth();
-    return rows && typeof rows === "object" ? rows : null;
+    if (!rows || typeof rows !== "object" || Array.isArray(rows)) return null;
+    // host.js passes the loader `async () => authCopy(key)`: even called
+    // with no argument, getAuth() resolves to THIS account's single row
+    // (a bare row object, not keyed). The keyed shape {key: row} never
+    // actually happens in production — a row is recognized by its type
+    // field, and wrapped under its own metadata.poolSlot so keying checks
+    // (isPoolAuthRow: provider or provider#…) still pass. Cross-account
+    // enumeration was never available this way; the pool operates on
+    // the scoped row plus whatever vault rows remain (until migration).
+    if (rows.type === "oauth" || rows.type === "api") {
+      const key = `gptfree-pool#${rows.metadata?.poolSlot || "scoped"}`;
+      return { [key]: rows };
+    }
+    return rows;
   } catch {
     return null;
   }
