@@ -49,13 +49,15 @@ class BrowserProfileTest(unittest.TestCase):
             self.assertIn("Windows NT 10.0", ua)
 
     def test_tls_profile_is_one_cloudflare_serves(self):
-        # Measured 2026-11-19 from the magpie host: chrome151 and chrome150
-        # answer 200 (five out of five), chrome110 always has.  Every entry
-        # here presents the browser it names, so the UA and the client hints
-        # follow whichever one the installed curl_cffi offers.  Changing this
-        # without re-running that matrix breaks image and text generation.
+        # Measured 2026-12-09 from the magpie host (curl_cffi 0.17.x):
+        # chrome154 and chrome152 answer 200 on Windows; 151, 150, 110 and
+        # the macOS builds are all answered 403 now.  Every entry here
+        # presents the browser it names, so the UA and the client hints
+        # follow whichever one the installed curl_cffi offers.  Changing
+        # this without re-running that matrix breaks image and text
+        # generation.
         self.assertIn(
-            browser_profile.IMPERSONATE, {"chrome151", "chrome150", "chrome110"}
+            browser_profile.IMPERSONATE, {"chrome154", "chrome152", "chrome99"}
         )
         self.assertEqual(browser_profile.IMPERSONATE, "chrome" + browser_profile.VERSION)
 

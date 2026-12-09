@@ -56,10 +56,14 @@ _MAC_UA = (
 # (version, platform the profile presents, UA template), best first.  Each
 # entry answered 200 on the matrix above; each UA is the one that profile
 # presents on its own.
+# Measured live against chatgpt.com's edge, 2026-12-09 (curl_cffi 0.17.x):
+# 151 and 150 (both platforms) are answered 403, as are the macOS builds of
+# 152 and chrome110 from older curl_cffi. 154, 152 and 99 on Windows pass.
+# The matrix moves — when these start failing, re-measure before reordering.
 _PROFILES = (
-    ("151", '"Windows"', _WIN_UA),
-    ("150", '"macOS"', _MAC_UA),
-    ("110", '"Windows"', _WIN_UA),
+    ("154", '"Windows"', _WIN_UA),
+    ("152", '"Windows"', _WIN_UA),
+    ("99", '"Windows"', _WIN_UA),
 )
 
 
