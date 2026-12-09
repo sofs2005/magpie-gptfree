@@ -319,3 +319,31 @@ test("archiveVaultIfMigrated archives only when every vault account has an auth 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("decodeRowEmail recovers the address from a full label and from row.email", () => {
+  // rows built after the unmasking: metadata.email is the full label
+  const labeled = {
+    type: "oauth", access: "",
+    metadata: { email: "untying-size-kudos@duck.com · 4f64a1a5", poolSlot: "s4f64a1a579" },
+  };
+  assert.equal(decodeRowEmail(labeled), "untying-size-kudos@duck.com");
+  // rows built by v0.15.1+: a top-level email survives masked or renamed labels
+  const fresh = {
+    type: "oauth", access: "", email: "ps-direct@duck.com",
+    metadata: { email: "ps***@duck.com · 34c4c399", poolSlot: "s34c4c399e0" },
+  };
+  assert.equal(decodeRowEmail(fresh), "ps-direct@duck.com");
+  // a masked label alone is unrecoverable — that is what the server-side
+  // repair writes metadata.emailRaw for
+  const maskedOnly = {
+    type: "oauth", access: "",
+    metadata: { email: "ps***@duck.com · 34c4c399", poolSlot: "s34c4c399e0" },
+  };
+  assert.equal(decodeRowEmail(maskedOnly), "");
+  // emailRaw wins over the label fallback when both exist
+  const both = {
+    type: "oauth", access: "",
+    metadata: { email: "a@b.com · deadbeef", emailRaw: "real@b.com", poolSlot: "sx" },
+  };
+  assert.equal(decodeRowEmail(both), "real@b.com");
+});
