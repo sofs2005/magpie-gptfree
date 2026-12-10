@@ -68,18 +68,20 @@ test("auth.import reports parse errors and login failures per line without block
   assert.ok(failures.some((r) => /第 \d+ 行/.test(r.error)));
 });
 
-test("auth.import honours the 100-account cap and the abort signal", async () => {
+test("auth.import honours the 100-account cap and ignores the abort signal", async () => {
   const s = stubs();
   const many = Array.from({ length: 120 }, (_, i) => line(`u${i}@example.com`)).join("\n");
   const out = await importAccountTexts([many], s);
   assert.equal(out.filter((r) => r.type === "success").length, 100);
   assert.ok(out.some((r) => /最多导入 100/.test(r.error || "")));
 
+  // The host's abort signal fires on browser disconnect (frontend timeout),
+  // not on a conscious cancel — so the batch must run to completion anyway.
+  // Every verified account is already on disk by then (saveRowEarly).
   const controller = new AbortController();
   controller.abort();
-  const cancelled = await importAccountTexts([line("x@example.com")], { ...stubs(), signal: controller.signal });
-  assert.equal(cancelled[0].type, "failed");
-  assert.match(cancelled[0].error, /取消/);
+  const finished = await importAccountTexts([line("x@example.com")], { ...stubs(), signal: controller.signal });
+  assert.equal(finished[0].type, "success");
 });
 
 test("an in-flight import exposes isImporting() so the sweep pauses", async () => {
@@ -173,7 +175,7 @@ test("import runs accounts concurrently but reports them in input order", async 
   assert.ok(elapsed < 400, `expected parallel completion, took ${elapsed}ms`);
 });
 
-test("a cancelled batch reports unstarted accounts as cancelled", async () => {
+test("a disconnected client still gets the whole batch imported", async () => {
   const login = async (account) => {
     await new Promise((r) => setTimeout(r, 80));
     return { tokens: { access: "tok-" + account.email } };
@@ -181,11 +183,13 @@ test("a cancelled batch reports unstarted accounts as cancelled", async () => {
   const verifyToken = async () => ({ accepted: true });
   const ctl = new AbortController();
   const accounts = Array.from({ length: 8 }, (_, i) => `u${i}@x.com----pw----JBSWY3DPEHPK3PXP`).join("\n");
+  // simulate the frontend timeout: the request dies 30ms into the batch
   setTimeout(() => ctl.abort(), 30);
   const results = await importAccountTexts([accounts], {
     login, verifyToken, statsFile: null, signal: ctl.signal,
   });
   assert.equal(results.length, 8);
-  const cancelled = results.filter((r) => r.error === "导入已取消");
-  assert.ok(cancelled.length > 0, "expected some accounts marked cancelled");
+  // nothing is cancelled or dropped: every account is verified and saved
+  assert.equal(results.filter((r) => r.type === "success").length, 8);
+  assert.ok(!results.some((r) => /取消/.test(r.error || "")), "no account may be cancelled by client disconnect");
 });
