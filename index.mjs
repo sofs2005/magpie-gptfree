@@ -18,7 +18,6 @@ import { CODEX_BASE, discoverPoolModels, poolFetch, probeAccountImageQuota, read
 import { POOL_MARKER, POOL_PROVIDER, accountSlotTag } from "./lib/pool-connection.mjs";
 import { importAccountTexts } from "./lib/auth-import.mjs";
 import { isImporting } from "./lib/importer.mjs";
-import { latestBatchSummary } from "./lib/import-journal.mjs";
 import { startQuotaSweep } from "./lib/quota-sweep.mjs";
 import {
   clearRenewalFailures,
@@ -472,42 +471,23 @@ export const GPTFreePoolPlugin = async (ctx = {}) => {
         }
 
         const when = cached?.limitedUntil || resetsAt;
-        // Import progress surfaced in the account view: magpie's frontend
-        // gives up on the import request when the reverse proxy times out,
-        // so the batch result never reaches the screen. The journal is the
-        // durable record — attach its live summary here, where the 30s
-        // usage poll already refreshes, so the user can watch a batch
-        // finish instead of staring at a frozen dialog.
-        const windows = typeof quota === "number" ? [{
-          name: "生图额度",
-          balance: quota,
-          unit: "张",
-          // Both image models spend this one allowance.
-          model: "image",
-          ...(when ? { resetsAt: when } : {}),
-        }] : [];
-        try {
-          const summary = latestBatchSummary();
-          const active = isImporting();
-          if (summary && (active || !summary.finished || Date.now() - new Date(summary.at).getTime() < 30 * 60 * 1000)) {
-            const state = active && !summary.finished
-              ? `进行中 ${summary.done}/${summary.total}`
-              : `完成 ✓${summary.ok} ✗${summary.failed}`;
-            windows.push({
-              name: `最近导入 ${state}`,
-              balance: summary.done,
-              unit: `/${summary.total} 个`,
-              model: "image",
-              detail: summary.entries
-                .map((e) => `${e.ok ? "✓" : "✗"} ${e.user}${e.error ? ` — ${String(e.error).slice(0, 60)}` : ""}`)
-                .join("\n"),
-            });
-          }
-        } catch {}
+        // NOTE: import progress used to ride along as an extra window here,
+        // but magpie renders every window as a quota allowance (with the
+        // percentage-limit dropdown), which made a nonsensical "最近导入
+        // 剩余 3/3 个" pseudo-quota. Reverted in v0.16.5 — the durable
+        // record is gptfree-import-journal.jsonl beside plugin-auth.json;
+        // check it after a batch instead of staring at the frozen dialog.
         return {
           plan,
           user: account.email,
-          windows,
+          windows: typeof quota === "number" ? [{
+            name: "生图额度",
+            balance: quota,
+            unit: "张",
+            // Both image models spend this one allowance.
+            model: "image",
+            ...(when ? { resetsAt: when } : {}),
+          }] : [],
           ...(refreshError ? { error: refreshError } : {}),
         };
       },
