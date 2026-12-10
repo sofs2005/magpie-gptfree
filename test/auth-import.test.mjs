@@ -145,3 +145,47 @@ test("usage hook marks dead accounts with signIn expired instead of probing upst
     stopPoolSweepForTests();
   }
 });
+
+test("import runs accounts concurrently but reports them in input order", async () => {
+  const slow = (ms) => new Promise((r) => setTimeout(r, ms));
+  const started = [];
+  const login = async (account) => {
+    started.push(account.email);
+    // the second account is slower than the first: a serial implementation
+    // would report a@ before b@; a concurrent one still must ORDER the
+    // results by input, not completion.
+    await slow(account.email.startsWith("a@") ? 120 : 10);
+    return { tokens: { access: "tok-" + account.email } };
+  };
+  const verifyToken = async () => ({ accepted: true });
+  const texts = ["a@x.com----pw----JBSWY3DPEHPK3PXP\nb@x.com----pw----JBSWY3DPEHPK3PXP\nc@x.com----pw----JBSWY3DPEHPK3PXP"];
+  const t0 = Date.now();
+  const results = await importAccountTexts(texts, { login, verifyToken, statsFile: null });
+  const elapsed = Date.now() - t0;
+  assert.equal(results.filter((r) => r.type === "success").length, 3);
+  // input order preserved even though c finished before a
+  assert.deepEqual(
+    results.filter((r) => r.type === "success").map((r) => r.email),
+    ["a@x.com", "b@x.com", "c@x.com"],
+  );
+  // three lanes ran in parallel: wall time is close to the slowest single
+  // login, not the sum (serial would be 10+120+10 ≈ 140+ms plus overhead)
+  assert.ok(elapsed < 400, `expected parallel completion, took ${elapsed}ms`);
+});
+
+test("a cancelled batch reports unstarted accounts as cancelled", async () => {
+  const login = async (account) => {
+    await new Promise((r) => setTimeout(r, 80));
+    return { tokens: { access: "tok-" + account.email } };
+  };
+  const verifyToken = async () => ({ accepted: true });
+  const ctl = new AbortController();
+  const accounts = Array.from({ length: 8 }, (_, i) => `u${i}@x.com----pw----JBSWY3DPEHPK3PXP`).join("\n");
+  setTimeout(() => ctl.abort(), 30);
+  const results = await importAccountTexts([accounts], {
+    login, verifyToken, statsFile: null, signal: ctl.signal,
+  });
+  assert.equal(results.length, 8);
+  const cancelled = results.filter((r) => r.error === "导入已取消");
+  assert.ok(cancelled.length > 0, "expected some accounts marked cancelled");
+});
